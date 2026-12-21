@@ -1,0 +1,2606 @@
+import { format } from "shared/sql";
+import { MetricInterface } from "shared/types/metric";
+import {
+  ColumnRef,
+  FactMetricInterface,
+  FactMetricType,
+  MetricCappingSettings,
+  RowFilter,
+} from "shared/types/fact-table";
+import {
+  DataSourceInterface,
+  DataSourceType,
+  ExposureQuery,
+} from "shared/types/datasource";
+import { DimensionInterface } from "shared/types/dimension";
+import { Dimension } from "shared/types/integrations";
+import { SqlDialect } from "shared/types/sql";
+import { getRowFilterSQL } from "shared/experiments";
+import { buildUnitsQuerySettingsFromSnapshot } from "shared/util";
+import {
+  bigQueryDialect,
+  mysqlDialect,
+  clickHouseDialect,
+  snowflakeDialect,
+  redshiftDialect,
+  databricksDialect,
+  mssqlDialect,
+  postgresDialect,
+  prestoDialect,
+  verticaDialect,
+  adobeExperiencePlatformQueryServiceDialect,
+} from "shared/dialects";
+import { getInformationSchemaColumns } from "back-end/src/services/informationSchema";
+import { getSourceIntegrationObject } from "back-end/src/services/datasource";
+import type SqlIntegration from "back-end/src/integrations/SqlIntegration";
+import Snowflake from "back-end/src/integrations/Snowflake";
+import BigQuery from "back-end/src/integrations/BigQuery";
+import { addCaseWhenTimeFilter } from "back-end/src/integrations/sql/clauses/add-case-when-time-filter";
+import { getAggregateMetricColumnLegacyMetrics } from "back-end/src/integrations/sql/columns/aggregate-metric-column-legacy-metrics";
+import { getMaxHoursToConvert } from "back-end/src/integrations/sql/dates/max-hours-to-convert";
+import { getFactMetricCTE } from "back-end/src/integrations/sql/ctes/fact-metric-cte";
+import { getExperimentFactMetricsQuery } from "back-end/src/integrations/sql/queries/experiment-fact-metrics-query";
+import { N_STAR_VALUES } from "back-end/src/services/experimentQueries/constants";
+import { getFeatureEvalDiagnosticsQuery } from "back-end/src/integrations/sql/queries/feature-eval-diagnostics-query";
+import { getExperimentExposuresQuery } from "back-end/src/integrations/sql/queries/experiment-exposures-query";
+import { factMetricFactory } from "./factories/FactMetric.factory";
+import { factTableFactory } from "./factories/FactTable.factory";
+
+describe("bigquery integration", () => {
+  it("builds the correct aggregate metric column", () => {
+    const baseMetric: MetricInterface = {
+      datasource: "",
+      dateCreated: new Date(),
+      dateUpdated: new Date(),
+      description: "",
+      id: "",
+      ignoreNulls: false,
+      inverse: false,
+      name: "",
+      organization: "",
+      owner: "",
+      queries: [],
+      runStarted: null,
+      type: "binomial",
+      userIdColumns: {
+        user_id: "user_id",
+        anonymous_id: "anonymous_id",
+      },
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 72,
+        delayUnit: "hours",
+        delayValue: 0,
+      },
+      priorSettings: {
+        override: false,
+        proper: false,
+        mean: 0,
+        stddev: 0.1,
+      },
+      cappingSettings: {
+        type: "",
+        value: 0,
+      },
+      userIdTypes: ["anonymous_id", "user_id"],
+    };
+
+    const customNumberAggMetric: MetricInterface = {
+      ...baseMetric,
+      ...{
+        type: "count",
+        queryFormat: "sql",
+        aggregation: "33",
+      },
+    };
+    const customCountAgg: MetricInterface = {
+      ...baseMetric,
+      ...{
+        type: "count",
+        queryFormat: "sql",
+        aggregation: "COUNT(*) / (5 + COUNT(*))",
+      },
+    };
+    const normalSqlMetric: MetricInterface = {
+      ...baseMetric,
+      ...{
+        type: "count",
+        queryFormat: "sql",
+      },
+    };
+    // builder metrics not tested
+
+    expect(
+      addCaseWhenTimeFilter(bigQueryDialect, {
+        col: "val",
+        metric: normalSqlMetric,
+        overrideConversionWindows: false,
+        endDate: new Date(),
+        metricTimestampColExpr: "m.timestamp",
+        exposureTimestampColExpr: "d.timestamp",
+      }).replace(/\s+/g, " "),
+    ).toEqual(
+      "(CASE WHEN m.timestamp >= d.timestamp AND m.timestamp <= DATETIME_ADD(d.timestamp, INTERVAL 72 HOUR) THEN val ELSE NULL END)",
+    );
+
+    const date = new Date();
+    const endDateFilter = `AND m.timestamp <= ${bigQueryDialect.toTimestamp(
+      date,
+    )}`;
+    expect(
+      addCaseWhenTimeFilter(bigQueryDialect, {
+        col: "val",
+        metric: normalSqlMetric,
+        overrideConversionWindows: true,
+        endDate: date,
+        metricTimestampColExpr: "m.timestamp",
+        exposureTimestampColExpr: "d.timestamp",
+      }).replace(/\s+/g, " "),
+    ).toEqual(
+      `(CASE WHEN m.timestamp >= d.timestamp ${endDateFilter} THEN val ELSE NULL END)`,
+    );
+
+    expect(
+      getAggregateMetricColumnLegacyMetrics(bigQueryDialect, {
+        metric: customNumberAggMetric,
+      }),
+    ).toEqual("(CASE WHEN value IS NOT NULL THEN 33 ELSE 0 END)");
+    expect(
+      getAggregateMetricColumnLegacyMetrics(bigQueryDialect, {
+        metric: customCountAgg,
+      }),
+    ).toEqual("COUNT(value) / (5 + COUNT(value))");
+    expect(
+      getAggregateMetricColumnLegacyMetrics(bigQueryDialect, {
+        metric: normalSqlMetric,
+      }),
+    ).toEqual("SUM(COALESCE(value, 0))");
+  });
+  it("correctly picks date windows", () => {
+    const baseMetric: MetricInterface = {
+      datasource: "",
+      dateCreated: new Date(),
+      dateUpdated: new Date(),
+      description: "",
+      id: "",
+      ignoreNulls: false,
+      inverse: false,
+      name: "",
+      organization: "",
+      owner: "",
+      queries: [],
+      runStarted: null,
+      type: "binomial",
+      userIdColumns: {
+        user_id: "user_id",
+        anonymous_id: "anonymous_id",
+      },
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 72,
+        delayUnit: "hours",
+        delayValue: 0,
+      },
+      cappingSettings: {
+        type: "",
+        value: 0,
+      },
+      priorSettings: {
+        override: false,
+        proper: false,
+        mean: 0,
+        stddev: 0.1,
+      },
+      userIdTypes: ["anonymous_id", "user_id"],
+    };
+
+    const numeratorMetric: MetricInterface = {
+      ...baseMetric,
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 24,
+        delayUnit: "hours",
+        delayValue: -4,
+      },
+    };
+    const denominatorCountMetric: MetricInterface = {
+      ...baseMetric,
+      type: "count",
+
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 1,
+        delayUnit: "hours",
+        delayValue: 0,
+      },
+    };
+    const denominatorBinomialMetric: MetricInterface = {
+      ...baseMetric,
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 1,
+        delayUnit: "hours",
+        delayValue: 0,
+      },
+    };
+    const activationMetric: MetricInterface = {
+      ...baseMetric,
+      windowSettings: {
+        type: "conversion",
+        windowUnit: "hours",
+        windowValue: 72,
+        delayUnit: "hours",
+        delayValue: 0,
+      },
+    };
+
+    // standard metric
+    expect(getMaxHoursToConvert(false, [numeratorMetric], null)).toEqual(20);
+
+    // funnel metric
+    expect(
+      getMaxHoursToConvert(
+        true,
+        [denominatorBinomialMetric].concat([numeratorMetric]),
+        null,
+      ),
+    ).toEqual(21);
+
+    // ratio metric
+    expect(
+      getMaxHoursToConvert(
+        false,
+        [denominatorCountMetric].concat([numeratorMetric]),
+        null,
+      ),
+    ).toEqual(20);
+
+    // ratio metric activated
+    expect(
+      getMaxHoursToConvert(
+        false,
+        [denominatorCountMetric].concat([numeratorMetric]),
+        activationMetric,
+      ),
+    ).toEqual(92);
+  });
+
+  it("escape single quotes and backslash correctly", () => {
+    expect(bigQueryDialect.escapeStringLiteral(`test\\'string`)).toEqual(
+      `test\\\\\\'string`,
+    );
+  });
+
+  it("escapes backslash and single quotes for MySQL", () => {
+    expect(mysqlDialect.escapeStringLiteral(`test\\'string`)).toEqual(
+      `test\\\\''string`,
+    );
+  });
+
+  it("escapes backslash and single quotes for ClickHouse", () => {
+    expect(clickHouseDialect.escapeStringLiteral(`test\\'string`)).toEqual(
+      `test\\\\''string`,
+    );
+  });
+
+  it("escapes backslash and single quotes for Snowflake", () => {
+    expect(snowflakeDialect.escapeStringLiteral(`test\\'string`)).toEqual(
+      `test\\\\''string`,
+    );
+  });
+
+  it("escapes backslash and single quotes for Redshift", () => {
+    expect(redshiftDialect.escapeStringLiteral(`test\\'string`)).toEqual(
+      `test\\\\''string`,
+    );
+  });
+
+  describe("ClickHouse jsonExtract JSON path quoting", () => {
+    it("backtick-quotes a native-JSON key that isn't a safe identifier", () => {
+      const sql = clickHouseDialect.jsonExtract(
+        "attributes",
+        "company id",
+        false,
+      );
+      expect(sql).toContain("attributes.`company id`::Nullable(String)");
+      // Fallback (String column) branch still passes the raw key as a literal.
+      expect(sql).toContain("JSONExtractString(attributes, 'company id')");
+    });
+
+    it("leaves a safe identifier key unquoted", () => {
+      const sql = clickHouseDialect.jsonExtract(
+        "attributes",
+        "company_id",
+        false,
+      );
+      expect(sql).toContain("attributes.company_id::Nullable(String)");
+    });
+
+    it("quotes the key in the numeric branch too", () => {
+      const sql = clickHouseDialect.jsonExtract(
+        "attributes",
+        "company id",
+        true,
+      );
+      expect(sql).toContain(
+        "toFloat64OrNull(attributes.`company id`::Nullable(String))",
+      );
+    });
+
+    it("escapes backticks within a key", () => {
+      const sql = clickHouseDialect.jsonExtract("attributes", "a`b", false);
+      expect(sql).toContain("attributes.`a``b`::Nullable(String)");
+    });
+  });
+
+  describe("LIKE row filters with real dialects", () => {
+    const factTable = factTableFactory.build({
+      columns: [
+        {
+          column: "event_name",
+          datatype: "string",
+          dateCreated: new Date(),
+          dateUpdated: new Date(),
+          description: "",
+          numberFormat: "",
+          name: "Event Name",
+          deleted: false,
+        },
+      ],
+    });
+
+    const likeSQL = (dialect: SqlDialect, value: string) =>
+      getRowFilterSQL({
+        factTable,
+        rowFilter: {
+          column: "event_name",
+          operator: "starts_with",
+          values: [value],
+        },
+        escapeStringLiteral: dialect.escapeStringLiteral,
+        jsonExtract: dialect.jsonExtract,
+        evalBoolean: dialect.evalBoolean,
+        stringMatch: dialect.stringMatch,
+      });
+
+    it("emits a valid BigQuery pattern with no ESCAPE clause", () => {
+      expect(likeSQL(bigQueryDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%')`,
+      );
+    });
+
+    it("emits a valid ClickHouse pattern with no ESCAPE clause", () => {
+      expect(likeSQL(clickHouseDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%')`,
+      );
+    });
+
+    it("emits a Snowflake pattern with a doubled-backslash ESCAPE clause", () => {
+      expect(likeSQL(snowflakeDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%' ESCAPE '\\')`,
+      );
+    });
+
+    it("emits a Redshift pattern with a doubled-backslash ESCAPE clause", () => {
+      expect(likeSQL(redshiftDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%' ESCAPE '\\')`,
+      );
+    });
+
+    it("matches a literal backslash on Redshift", () => {
+      expect(likeSQL(redshiftDialect, String.raw`a\b`)).toEqual(
+        String.raw`(event_name LIKE 'a\\\\b%' ESCAPE '\\')`,
+      );
+    });
+
+    it("emits a valid MySQL pattern with no ESCAPE clause", () => {
+      expect(likeSQL(mysqlDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%')`,
+      );
+    });
+
+    it("emits a valid Databricks pattern with no ESCAPE clause", () => {
+      expect(likeSQL(databricksDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\\_bar%')`,
+      );
+    });
+
+    it("emits a valid Adobe Experience Platform Query Service pattern with no ESCAPE clause", () => {
+      expect(
+        likeSQL(adobeExperiencePlatformQueryServiceDialect, "foo_bar"),
+      ).toEqual(String.raw`(event_name LIKE 'foo\\_bar%')`);
+    });
+
+    it("emits a valid Postgres pattern with no ESCAPE clause", () => {
+      expect(likeSQL(postgresDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\_bar%')`,
+      );
+    });
+
+    it("emits a valid Vertica pattern with no ESCAPE clause", () => {
+      expect(likeSQL(verticaDialect, "foo_bar")).toEqual(
+        String.raw`(event_name LIKE 'foo\_bar%')`,
+      );
+    });
+
+    it("brackets wildcards for SQL Server instead of an ESCAPE clause", () => {
+      expect(likeSQL(mssqlDialect, "foo_bar")).toEqual(
+        `(event_name LIKE 'foo[_]bar%')`,
+      );
+    });
+
+    it("brackets the [ metacharacter for SQL Server", () => {
+      expect(likeSQL(mssqlDialect, "a[b")).toEqual(
+        `(event_name LIKE 'a[[]b%')`,
+      );
+    });
+
+    it("leaves ] bare for SQL Server", () => {
+      expect(likeSQL(mssqlDialect, "a]b[c")).toEqual(
+        `(event_name LIKE 'a]b[[]c%')`,
+      );
+    });
+  });
+
+  function trimLeadingWhitespace(str: string) {
+    return str
+      .split("\n")
+      .map((line) => line.trimStart())
+      .join("\n");
+  }
+
+  // ===== FACT METRIC TESTS =====
+  it("generates basic fact metric CTE for mean metric", () => {
+    const factTable = factTableFactory.build();
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+    });
+
+    expect(trimLeadingWhitespace(result)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "m.value as m0_value\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00'\n" +
+        "",
+    );
+  });
+
+  it("uses the fact table's timestamp column and aliases it to timestamp", () => {
+    const factTable = factTableFactory.build({
+      sql: "SELECT user_id, anonymous_id, event_time, value FROM events",
+      timestampColumn: "event_time",
+    });
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate: new Date("2023-01-01"),
+      endDate: new Date("2023-01-31"),
+    });
+
+    expect(result).toContain("CAST(m.event_time as DATETIME) as timestamp");
+    expect(result).toContain(
+      "WHERE m.event_time >= '2023-01-01 00:00:00' AND m.event_time <= '2023-01-31 00:00:00'",
+    );
+    expect(result).not.toContain("m.timestamp");
+  });
+
+  it("maps identifier columns and aliases them back to the id type", () => {
+    const factTable = factTableFactory.build({
+      sql: "SELECT userId, anonId, props, timestamp, value FROM events",
+      userIdColumns: { user_id: "userId", anonymous_id: "anonId" },
+    });
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const params = {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      startDate: new Date("2023-01-01"),
+      endDate: new Date("2023-01-31"),
+    };
+
+    // Base id type is on the fact table: select the mapped column directly.
+    const result = getFactMetricCTE(bigQueryDialect, {
+      ...params,
+      baseIdType: "user_id",
+      idJoinMap: {},
+    });
+    expect(result).toContain("userId as user_id");
+    expect(result).not.toContain("user_id as user_id");
+
+    // Base id type isn't on the fact table: join on the mapped column instead.
+    const joined = getFactMetricCTE(bigQueryDialect, {
+      ...params,
+      baseIdType: "device_id",
+      idJoinMap: { anonymous_id: "__identities" },
+    });
+    expect(joined).toContain(
+      "JOIN __identities i ON (i.anonymous_id = m.anonId)",
+    );
+
+    // A mapped virtual column inlines its expression in the identifier position.
+    const virtual = getFactMetricCTE(bigQueryDialect, {
+      ...params,
+      factTable: factTableFactory.build({
+        id: factTable.id,
+        sql: "SELECT userId, anonId, timestamp, value FROM events",
+        userIdColumns: { user_id: "combined_id" },
+        columns: [
+          {
+            column: "combined_id",
+            name: "combined_id",
+            description: "",
+            datatype: "string",
+            numberFormat: "",
+            deleted: false,
+            dateCreated: new Date(0),
+            dateUpdated: new Date(0),
+            isVirtual: true,
+            sql: "COALESCE(userId, anonId)",
+          },
+        ],
+      }),
+      baseIdType: "user_id",
+      idJoinMap: {},
+    });
+    // No alias prefix here: the expression sits directly in the SELECT over
+    // the fact table subquery, same as the plain mapped column above.
+    expect(virtual).toContain("(COALESCE(userId, anonId)) as user_id");
+    expect(virtual).toContain("m.value as m0_value");
+  });
+
+  it("substitutes {{experimentId}} in fact table SQL when experimentId is provided", () => {
+    const factTable = factTableFactory.build({
+      sql: "SELECT user_id, timestamp, value FROM events WHERE sample_type = CONCAT('experiment:', '{{experimentId}}')",
+    });
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      experimentId: "my-experiment",
+    });
+
+    expect(result).toContain(
+      "WHERE sample_type = CONCAT('experiment:', 'my-experiment')",
+    );
+
+    // Outside experiment context, falls back to '%' so the variable is still
+    // valid (e.g. for `LIKE '{{experimentId}}'` patterns or column introspection).
+    const resultNoExperiment = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+    });
+
+    expect(resultNoExperiment).toContain(
+      "WHERE sample_type = CONCAT('experiment:', '%')",
+    );
+  });
+
+  it("substitutes {{phase.index}} in fact table SQL when phase is provided", () => {
+    const factTable = factTableFactory.build({
+      sql: "SELECT user_id, timestamp, value FROM events WHERE phase_index = '{{phase.index}}'",
+    });
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      phase: { index: "2" },
+    });
+
+    expect(result).toContain("WHERE phase_index = '2'");
+  });
+
+  it("substitutes {{customFields.*}} in fact table SQL when custom fields are provided", () => {
+    const factTable = factTableFactory.build({
+      sql: "SELECT user_id, timestamp, value FROM events WHERE region = {{sqlstring customFields.region}}",
+    });
+    const factMetric = factMetricFactory.build({
+      metricType: "mean",
+      numerator: {
+        factTableId: factTable.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: factMetric, index: 0 }],
+      factTable,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      customFields: { region: "north-america" },
+    });
+
+    expect(result).toContain("WHERE region = 'north-america'");
+  });
+
+  it("generates CTE with metric filters in where clause if all metrics have filters", () => {
+    const factTableWithFilters = factTableFactory.build({
+      filters: [
+        {
+          id: "filter1",
+          dateCreated: new Date("2023-01-01"),
+          dateUpdated: new Date("2023-01-01"),
+          name: "Test Filter",
+          description: "A test filter",
+          value: "event_type = 'purchase'",
+        },
+      ],
+    });
+
+    // regular filter
+    const factMetric = factMetricFactory.build({
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "value",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+    });
+    // inline filter
+    const factMetric2 = factMetricFactory.build({
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "value",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "=",
+            column: "country",
+            values: ["UK"],
+          },
+        ],
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [factMetric, factMetric2].map((metric, index) => ({
+        metric,
+        index,
+      })),
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    expect(trimLeadingWhitespace(result)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.value ELSE NULL END as m0_value,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((country = 'UK')) THEN m.value ELSE NULL END as m1_value\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00' AND ((event_type = 'purchase')\nOR\n(country = 'UK'))\n" +
+        "",
+    );
+
+    // fact metric with no filter
+    const factMetric3 = factMetricFactory.build({
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "value",
+        aggregation: "sum",
+      },
+    });
+
+    const result2 = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [factMetric, factMetric2, factMetric3].map(
+        (metric, index) => ({ metric, index }),
+      ),
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    // Has no filters since there is a metric missing a filter
+    expect(trimLeadingWhitespace(result2)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.value ELSE NULL END as m0_value,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((country = 'UK')) THEN m.value ELSE NULL END as m1_value,\n" +
+        "-- Test Fact Metric\n" +
+        "m.value as m2_value\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00'\n" +
+        "",
+    );
+  });
+
+  it("generates CTE without duplicate metric filters if they are the same", () => {
+    const factTableWithFilters = factTableFactory.build({
+      filters: [
+        {
+          id: "filter1",
+          dateCreated: new Date("2023-01-01"),
+          dateUpdated: new Date("2023-01-01"),
+          name: "Test Filter",
+          description: "A test filter",
+          value: "event_type = 'purchase'",
+        },
+      ],
+    });
+    const factMetric1 = factMetricFactory.build({
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "value",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+    });
+    const factMetric2 = factMetricFactory.build({
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "value2",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [factMetric1, factMetric2].map((metric, index) => ({
+        metric,
+        index,
+      })),
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    expect(trimLeadingWhitespace(result)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.value ELSE NULL END as m0_value,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.value2 ELSE NULL END as m1_value\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00' AND (event_type = 'purchase')\n" +
+        "",
+    );
+  });
+
+  it("generates CTE with metric filters for a ratio metric where two filters are applied", () => {
+    const factTableWithFilters = factTableFactory.build({
+      filters: [
+        {
+          id: "filter1",
+          dateCreated: new Date("2023-01-01"),
+          dateUpdated: new Date("2023-01-01"),
+          name: "Conversion Filter",
+          description: "Filter for conversions",
+          value: "event_type = 'purchase'",
+        },
+        {
+          id: "filter2",
+          dateCreated: new Date("2023-01-01"),
+          dateUpdated: new Date("2023-01-01"),
+          name: "Session Filter",
+          description: "Filter for sessions",
+          value: "event_type = 'session_start'",
+        },
+      ],
+    });
+
+    const ratioMetric = factMetricFactory.build({
+      metricType: "ratio",
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "conversions",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+      denominator: {
+        factTableId: factTableWithFilters.id,
+        column: "sessions",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter2"],
+          },
+        ],
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [{ metric: ratioMetric, index: 0 }],
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    expect(trimLeadingWhitespace(result)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.conversions ELSE NULL END as m0_value,\n" +
+        "-- Test Fact Metric (denominator)\n" +
+        "CASE WHEN ((event_type = 'session_start')) THEN m.sessions ELSE NULL END as m0_denominator\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00' AND ((event_type = 'purchase')\nOR\n(event_type = 'session_start'))\n" +
+        "",
+    );
+  });
+
+  it("generates CTE without metric filters in where clause if a numerator or a denominator has no filter", () => {
+    const factTableWithFilters = factTableFactory.build({
+      filters: [
+        {
+          id: "filter1",
+          dateCreated: new Date("2023-01-01"),
+          dateUpdated: new Date("2023-01-01"),
+          name: "Conversion Filter",
+          description: "Filter for conversions",
+          value: "event_type = 'purchase'",
+        },
+      ],
+    });
+    const ratioMetricWithDenominatorNoFilter = factMetricFactory.build({
+      metricType: "ratio",
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "conversions",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+      denominator: {
+        factTableId: factTableWithFilters.id,
+        column: "sessions",
+        aggregation: "sum",
+        // No filter
+        rowFilters: [],
+      },
+    });
+
+    const startDate = new Date("2023-01-01");
+    const endDate = new Date("2023-01-31");
+
+    const result = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [
+        { metric: ratioMetricWithDenominatorNoFilter, index: 0 },
+      ],
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    // Has no filters since there is a denominator missing a filter
+    expect(trimLeadingWhitespace(result)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.conversions ELSE NULL END as m0_value,\n" +
+        "-- Test Fact Metric (denominator)\n" +
+        "m.sessions as m0_denominator\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00'\n" +
+        "",
+    );
+
+    const ratioMetricWithNumeratorNoFilter = factMetricFactory.build({
+      metricType: "ratio",
+      numerator: {
+        factTableId: factTableWithFilters.id,
+        column: "conversions",
+        aggregation: "sum",
+        rowFilters: [],
+      },
+      denominator: {
+        factTableId: factTableWithFilters.id,
+        column: "sessions",
+        aggregation: "sum",
+        rowFilters: [
+          {
+            operator: "saved_filter",
+            values: ["filter1"],
+          },
+        ],
+      },
+    });
+
+    const result2 = getFactMetricCTE(bigQueryDialect, {
+      metricsWithIndices: [
+        { metric: ratioMetricWithNumeratorNoFilter, index: 0 },
+      ],
+      factTable: factTableWithFilters,
+      baseIdType: "user_id",
+      idJoinMap: {},
+      startDate,
+      endDate,
+      addFiltersToWhere: true,
+    });
+
+    // Has no filters since there is a numerator missing a filter
+    expect(trimLeadingWhitespace(result2)).toEqual(
+      "-- Fact Table (Test Fact Table)\n" +
+        "SELECT\n" +
+        "user_id as user_id,\n" +
+        "CAST(m.timestamp as DATETIME) as timestamp,\n" +
+        "-- Test Fact Metric\n" +
+        "m.conversions as m0_value,\n" +
+        "-- Test Fact Metric (denominator)\n" +
+        "CASE WHEN ((event_type = 'purchase')) THEN m.sessions ELSE NULL END as m0_denominator\n" +
+        "FROM(\n" +
+        "SELECT user_id, anonymous_id, timestamp, value FROM events\n" +
+        ") m\n" +
+        "\n" +
+        "WHERE m.timestamp >= '2023-01-01 00:00:00' AND m.timestamp <= '2023-01-31 00:00:00'\n" +
+        "",
+    );
+  });
+});
+
+describe("full fact metric experiment query - bigquery", () => {
+  let bqIntegration: BigQuery;
+
+  // Empty exposureQueryId resolves to lookup id "anonymous_id" in getExposureQuery.
+  // Real config avoids jest.spyOn on the module export (non-configurable under @swc/jest).
+  const testExposureQuery: ExposureQuery = {
+    id: "anonymous_id",
+    name: "Exposure",
+    description: "Exposure",
+    query: "*",
+    userIdType: "user_id",
+    dimensions: [],
+  };
+
+  beforeEach(() => {
+    // @ts-expect-error -- context not needed for test
+    bqIntegration = new BigQuery("", {
+      type: "bigquery",
+      settings: {
+        queries: {
+          exposure: [testExposureQuery],
+        },
+      },
+    });
+  });
+
+  // Create test fact tables
+  const ordersFactTable = factTableFactory.build({
+    id: "orders",
+    name: "Orders Fact Table",
+    sql: "*",
+    filters: [
+      {
+        id: "orders.mobile",
+        dateCreated: new Date("2023-01-01"),
+        dateUpdated: new Date("2023-01-01"),
+        name: "Mobile App Orders",
+        description: "Filter for mobile app orders",
+        value: "app = 'mobile'",
+      },
+    ],
+  });
+
+  const eventsFactTable = factTableFactory.build({
+    id: "events",
+    name: "Events Fact Table",
+    sql: "*",
+    filters: [
+      {
+        id: "events.mobile",
+        dateCreated: new Date("2023-01-01"),
+        dateUpdated: new Date("2023-01-01"),
+        name: "Mobile App Events",
+        description: "Filter for mobile app events",
+        value: "app = 'mobile'",
+      },
+    ],
+  });
+
+  const cappingTypes: MetricCappingSettings["type"][] = [
+    "",
+    "percentile",
+    "absolute",
+  ];
+  const aggregationTypes: ColumnRef["aggregation"][] = [
+    "sum",
+    "count distinct",
+    "max",
+  ];
+
+  const inlineFilters: (RowFilter | undefined)[] = [
+    undefined,
+    {
+      column: "type",
+      operator: "=",
+      values: ["discount"],
+    },
+  ];
+
+  const filters: (RowFilter | undefined)[] = [
+    undefined,
+    {
+      operator: "saved_filter",
+      values: ["orders.mobile"],
+    },
+  ];
+  const aggregateFilters: {
+    aggregateFilter: ColumnRef["aggregateFilter"];
+    aggregateFilterColumn: ColumnRef["aggregateFilterColumn"];
+  }[] = [
+    { aggregateFilter: undefined, aggregateFilterColumn: undefined },
+    {
+      aggregateFilter: ">= 3",
+      aggregateFilterColumn: "qty",
+    },
+  ];
+  const columns: ColumnRef["column"][] = [
+    "amount",
+    "$$count",
+    "$$distinctUsers",
+    "$$distinctDates",
+  ];
+  const binomialColumns: ColumnRef["column"][] = ["$$distinctUsers"];
+  const quantileSettings: FactMetricInterface["quantileSettings"][] = [
+    {
+      type: "unit",
+      quantile: 0.9,
+      ignoreZeros: false,
+    },
+    { type: "unit", quantile: 0.9, ignoreZeros: true },
+    { type: "event", quantile: 0.9, ignoreZeros: false },
+    { type: "event", quantile: 0.9, ignoreZeros: true },
+  ];
+  const windowSettings: FactMetricInterface["windowSettings"][] = [
+    {
+      type: "",
+      delayValue: 0,
+      delayUnit: "hours",
+      windowValue: 0,
+      windowUnit: "hours",
+    },
+    {
+      type: "conversion",
+      windowUnit: "hours",
+      windowValue: 72,
+      delayUnit: "hours",
+      delayValue: -24,
+    },
+    {
+      type: "lookback",
+      delayValue: 0,
+      delayUnit: "hours",
+      windowValue: 2,
+      windowUnit: "days",
+    },
+  ];
+  const retentionWindowSettings: FactMetricInterface["windowSettings"][] = [
+    {
+      type: "",
+      delayValue: 6,
+      delayUnit: "days",
+      windowValue: 0,
+      windowUnit: "days",
+    },
+  ];
+  const regressionAdjustmentSettings: {
+    regressionAdjustmentEnabled: boolean;
+    regressionAdjustmentDays: number;
+  }[] = [
+    {
+      regressionAdjustmentEnabled: false,
+      regressionAdjustmentDays: 0,
+    },
+    {
+      regressionAdjustmentEnabled: true,
+      regressionAdjustmentDays: 4,
+    },
+  ];
+
+  function generateFactMetrics(): FactMetricInterface[] {
+    const metrics: FactMetricInterface[] = [];
+
+    // Type-safe metric generators for each metric type
+    const generators = {
+      mean: () => {
+        for (const cappingType of cappingTypes) {
+          for (const aggregationType of aggregationTypes) {
+            for (const column of columns) {
+              for (const inlineFilter of inlineFilters) {
+                for (const filter of filters) {
+                  for (const windowSetting of windowSettings) {
+                    for (const regressionSetting of regressionAdjustmentSettings) {
+                      const metric = createMetric({
+                        metricType: "mean",
+                        cappingType,
+                        aggregationType,
+                        column,
+                        inlineFilter,
+                        filter,
+                        windowSetting,
+                        regressionSetting,
+                      });
+                      metrics.push(metric);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+
+      quantile: () => {
+        for (const quantileSetting of quantileSettings) {
+          const quantileAggregationTypes =
+            quantileSetting?.type === "event" ? [undefined] : aggregationTypes;
+          for (const aggregationType of quantileAggregationTypes) {
+            const quantileColumns =
+              quantileSetting?.type === "event" ? ["amount"] : columns;
+            for (const column of quantileColumns) {
+              for (const windowSetting of windowSettings) {
+                const metric = createMetric({
+                  metricType: "quantile",
+                  cappingType: undefined,
+                  aggregationType,
+                  column,
+                  inlineFilter: undefined,
+                  filter: undefined,
+                  windowSetting,
+                  regressionSetting: undefined,
+                  quantileSetting,
+                });
+                metrics.push(metric);
+              }
+            }
+          }
+        }
+      },
+
+      proportion: () => {
+        for (const column of binomialColumns) {
+          for (const inlineFilter of inlineFilters) {
+            for (const filter of filters) {
+              for (const aggregateFilter of aggregateFilters) {
+                for (const windowSetting of windowSettings) {
+                  for (const regressionSetting of regressionAdjustmentSettings) {
+                    const metric = createMetric({
+                      metricType: "proportion",
+                      column,
+                      inlineFilter,
+                      filter,
+                      windowSetting,
+                      regressionSetting,
+                      aggregateFilter: aggregateFilter.aggregateFilter,
+                      aggregateFilterColumn:
+                        aggregateFilter.aggregateFilterColumn,
+                    });
+                    metrics.push(metric);
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+
+      ratio: () => {
+        // aggregate filter on numerator not represented
+        // also skipping filters for ratio metrics
+        for (const cappingType of cappingTypes) {
+          // skip absolute capping
+          if (cappingType === "absolute") {
+            continue;
+          }
+          for (const aggregationType of aggregationTypes) {
+            // skip max aggregation type
+            if (aggregationType === "max") {
+              continue;
+            }
+            for (const column of columns) {
+              for (const windowSetting of windowSettings) {
+                for (const regressionSetting of regressionAdjustmentSettings) {
+                  for (const denominatorColumn of columns) {
+                    for (const denominatorAggregation of aggregationTypes) {
+                      const metric = createMetric({
+                        metricType: "ratio",
+                        cappingType,
+                        aggregationType,
+                        column,
+                        inlineFilter: undefined,
+                        filter: undefined,
+                        windowSetting,
+                        regressionSetting,
+                        denominatorColumn,
+                        denominatorAggregation,
+                      });
+                      metrics.push(metric);
+                    }
+                  }
+
+                  // cross cross table ratio with only one denominator/aggregation combo
+                  const metric = createMetric({
+                    metricType: "ratio",
+                    cappingType,
+                    aggregationType,
+                    column,
+                    inlineFilter: undefined,
+                    filter: undefined,
+                    windowSetting,
+                    regressionSetting,
+                    denominatorColumn: "$$count",
+                    denominatorAggregation: undefined,
+                    denominatorFactTableId: "events",
+                  });
+                  metrics.push(metric);
+                }
+              }
+            }
+          }
+        }
+      },
+
+      // retention is mostly just special proportion metrics
+      // so there are fewer combinations of tests here to
+      // keep the overall set down
+      retention: () => {
+        for (const column of binomialColumns) {
+          for (const inlineFilter of inlineFilters) {
+            for (const filter of filters) {
+              for (const aggregateFilter of aggregateFilters) {
+                for (const windowSetting of retentionWindowSettings) {
+                  // skip combined filters
+                  if (filter && inlineFilter) {
+                    continue;
+                  }
+                  // skip aggregate filters with pre-defined filters
+                  if (aggregateFilter.aggregateFilter && filter) {
+                    continue;
+                  }
+                  const metric = createMetric({
+                    metricType: "retention",
+                    column,
+                    inlineFilter,
+                    filter,
+                    windowSetting,
+                    aggregateFilter: aggregateFilter.aggregateFilter,
+                    aggregateFilterColumn:
+                      aggregateFilter.aggregateFilterColumn,
+                  });
+                  metrics.push(metric);
+                }
+              }
+            }
+          }
+        }
+      },
+    };
+
+    // Execute all generators
+    generators.mean();
+    generators.quantile();
+    generators.proportion();
+    generators.ratio();
+    generators.retention();
+
+    return metrics;
+  }
+
+  function createMetric(config: {
+    metricType: FactMetricType;
+    cappingType?: MetricCappingSettings["type"];
+    aggregationType?: ColumnRef["aggregation"];
+    column: string;
+    inlineFilter?: RowFilter | undefined;
+    filter?: RowFilter | undefined;
+    windowSetting?: FactMetricInterface["windowSettings"];
+    regressionSetting?: {
+      regressionAdjustmentEnabled: boolean;
+      regressionAdjustmentDays: number;
+    };
+    quantileSetting?: FactMetricInterface["quantileSettings"];
+    denominatorColumn?: string;
+    denominatorAggregation?: ColumnRef["aggregation"];
+    denominatorFactTableId?: string;
+    aggregateFilter?: ColumnRef["aggregateFilter"];
+    aggregateFilterColumn?: ColumnRef["aggregateFilterColumn"];
+  }): FactMetricInterface {
+    const {
+      metricType,
+      cappingType,
+      aggregationType,
+      column,
+      inlineFilter,
+      filter,
+      windowSetting,
+      regressionSetting,
+      quantileSetting,
+      denominatorColumn,
+      denominatorAggregation,
+      aggregateFilter,
+      aggregateFilterColumn,
+      denominatorFactTableId,
+    } = config;
+
+    // Generate unique ID based on all settings
+    const idParts = [
+      `type_${metricType}`,
+      cappingType ? `cap_${cappingType}` : "cap_none",
+      `agg_${aggregationType?.replace(" ", "_") ?? "none"}`,
+      `col_${column.replace("$$", "special_")}`,
+      inlineFilter ? `inline_${inlineFilter.column}` : "inline_none",
+      filter ? `filter_${filter.values?.[0].split(".")[1]}` : "filter_none",
+      windowSetting?.type ? `window_${windowSetting.type}` : "window_none",
+      regressionSetting?.regressionAdjustmentEnabled
+        ? `regadj_${regressionSetting.regressionAdjustmentDays}d`
+        : "regadj_none",
+      aggregateFilter
+        ? `aggfilter_${aggregateFilter.replace(/[<>=\s]/g, "_")}`
+        : "aggfilter_none",
+      aggregateFilterColumn
+        ? `aggfiltercol_${aggregateFilterColumn}`
+        : "aggfiltercol_none",
+    ];
+
+    // Add quantile-specific ID parts
+    if (quantileSetting) {
+      idParts.push(
+        `quant_${quantileSetting.type}_${quantileSetting.quantile}_${quantileSetting.ignoreZeros ? "ignoreZeros" : "includeZeros"}`,
+      );
+    }
+
+    // Add ratio-specific ID parts
+    if (denominatorColumn && denominatorAggregation) {
+      idParts.push(
+        `denom_${denominatorAggregation?.replace(" ", "_")}_${denominatorColumn.replace("$$", "special_")}`,
+      );
+    }
+
+    if (denominatorFactTableId) {
+      idParts.push(`denom_facttable_${denominatorFactTableId}`);
+    }
+
+    const id = idParts.join("__");
+
+    // Build base metric configuration
+    const baseConfig: Partial<FactMetricInterface> = {
+      id,
+      name: `Generated Metric: ${metricType} (${aggregationType || "sum"} ${column})`,
+      metricType,
+      numerator: {
+        factTableId: "orders",
+        column: column,
+        aggregation: aggregationType || "sum",
+        rowFilters: [
+          ...(inlineFilter ? [inlineFilter] : []),
+          ...(filter ? [filter] : []),
+        ],
+        aggregateFilter,
+        aggregateFilterColumn,
+      },
+      cappingSettings: {
+        type: (cappingType || "") as MetricCappingSettings["type"],
+        value:
+          cappingType === "percentile"
+            ? 0.95
+            : cappingType === "absolute"
+              ? 1000
+              : 0,
+        ignoreZeros: false,
+      },
+      windowSettings: windowSetting || {
+        type: "",
+        delayValue: 0,
+        delayUnit: "hours",
+        windowValue: 0,
+        windowUnit: "hours",
+      },
+      regressionAdjustmentEnabled:
+        regressionSetting?.regressionAdjustmentEnabled || false,
+      regressionAdjustmentDays:
+        regressionSetting?.regressionAdjustmentDays || 0,
+    };
+
+    // Handle metric type specific configurations
+    if (metricType === "ratio") {
+      // Ratio metrics need a denominator
+      return factMetricFactory.build({
+        ...baseConfig,
+        denominator: {
+          factTableId: denominatorFactTableId || "orders",
+          column: denominatorColumn || "amount",
+          aggregation: denominatorAggregation || "sum",
+        },
+      });
+    } else if (metricType === "quantile") {
+      // Quantile metrics need quantileSettings
+      return factMetricFactory.build({
+        ...baseConfig,
+        quantileSettings: quantileSetting || {
+          type: "unit",
+          quantile: 0.9,
+          ignoreZeros: false,
+        },
+      });
+    } else if (metricType === "proportion" || metricType === "retention") {
+      // Proportion and retention metrics should use $$count column if not already specified
+      return factMetricFactory.build({
+        ...baseConfig,
+        numerator: {
+          ...baseConfig.numerator,
+          column:
+            column === "$$count" || column === "$$distinctUsers"
+              ? column
+              : "$$count",
+          aggregation: "sum",
+        } as ColumnRef,
+      });
+    } else {
+      // Mean and other metrics
+      return factMetricFactory.build(baseConfig);
+    }
+  }
+
+  const factTableMap = new Map([
+    [ordersFactTable.id, ordersFactTable],
+    [eventsFactTable.id, eventsFactTable],
+  ]);
+
+  const metricsToTest = generateFactMetrics();
+
+  it("generates all metrics", () => {
+    expect(metricsToTest.map((m) => m.id)).toMatchSnapshot();
+  });
+
+  it.each(metricsToTest)(
+    "generated fact metric SQL is correct for $id",
+    (metric) => {
+      const startDate = new Date("2023-01-01");
+      const endDate = new Date("2023-01-31");
+
+      const settings = {
+        manual: false,
+        dimensions: [],
+        metricSettings: [],
+        goalMetrics: [],
+        secondaryMetrics: [],
+        guardrailMetrics: [],
+        activationMetric: null,
+        defaultMetricPriorSettings: {
+          override: false,
+          proper: false,
+          mean: 0,
+          stddev: 0,
+        },
+        regressionAdjustmentEnabled: true,
+        attributionModel: "firstExposure" as const,
+        experimentId: "",
+        queryFilter: "",
+        segment: "",
+        // TODO
+        skipPartialData: false,
+        datasourceId: "",
+        exposureQueryId: "",
+        startDate,
+        endDate,
+        variations: [],
+      };
+
+      const sql = getExperimentFactMetricsQuery(
+        bigQueryDialect,
+        bqIntegration.datasource,
+        {
+          settings,
+          unitsSource: "exposureQuery",
+          unitsSettings: buildUnitsQuerySettingsFromSnapshot(settings, {
+            query: testExposureQuery.query,
+            identifierType: testExposureQuery.userIdType,
+          }),
+          activationMetric: null,
+          dimensions: [],
+          segment: null,
+          metrics: [metric],
+          factTableMap,
+        },
+      );
+
+      // Normalize SQL for consistency
+      const normalizedSql = sql.replace(/\s+/g, " ").trim();
+
+      expect(format(normalizedSql, "bigquery")).toMatchSnapshot();
+    },
+  );
+});
+
+describe("quantile grid array packing is BigQuery-only", () => {
+  // The array-packed quantile grid is gated entirely on
+  // dialect.hasArrayQuantileGrid(). This drives two distinct behaviors:
+  //   1. SQL generation — getExperimentFactMetricsQuery emits ONE array column
+  //      (m0_quantile_grid) instead of N_STAR_VALUES.length * 2 scalar columns.
+  //   2. Column budgeting — getSourceProperties().hasArrayQuantileGrid (which
+  //      just forwards the dialect flag) flips chunkMetrics into efficient mode.
+  // These tests pin both behaviors to BigQuery so the optimization can't
+  // silently leak into another warehouse that doesn't actually support arrays.
+  const testExposureQuery: ExposureQuery = {
+    id: "anonymous_id",
+    name: "Exposure",
+    description: "Exposure",
+    query: "*",
+    userIdType: "user_id",
+    dimensions: [],
+  };
+
+  const ordersFactTable = factTableFactory.build({
+    id: "orders",
+    name: "Orders Fact Table",
+    sql: "*",
+  });
+  const factTableMap = new Map([[ordersFactTable.id, ordersFactTable]]);
+
+  // A single BigQuery instance only to source a valid (dialect-agnostic)
+  // datasource object — the SQL is generated from the dialect we pass in, not
+  // from the integration, so the same datasource feeds both branches and the
+  // ONLY difference between the two SQL strings is the dialect.
+  // @ts-expect-error -- context not needed for test
+  const datasourceIntegration = new BigQuery("", {
+    type: "bigquery",
+    settings: { queries: { exposure: [testExposureQuery] } },
+  });
+
+  const buildQuantileSql = (
+    dialect: SqlDialect,
+    quantileSettings: FactMetricInterface["quantileSettings"],
+  ): string => {
+    const metric = factMetricFactory.build({
+      id: "fact_uq1",
+      metricType: "quantile",
+      quantileSettings,
+      numerator: {
+        factTableId: "orders",
+        column: "amount",
+        aggregation: "sum",
+      },
+    });
+    const settings = {
+      manual: false,
+      dimensions: [],
+      metricSettings: [],
+      goalMetrics: [],
+      secondaryMetrics: [],
+      guardrailMetrics: [],
+      activationMetric: null,
+      defaultMetricPriorSettings: {
+        override: false,
+        proper: false,
+        mean: 0,
+        stddev: 0,
+      },
+      regressionAdjustmentEnabled: false,
+      attributionModel: "firstExposure" as const,
+      experimentId: "",
+      queryFilter: "",
+      segment: "",
+      skipPartialData: false,
+      datasourceId: "",
+      exposureQueryId: "",
+      startDate: new Date("2023-01-01"),
+      endDate: new Date("2023-01-31"),
+      variations: [],
+    };
+
+    return getExperimentFactMetricsQuery(
+      dialect,
+      datasourceIntegration.datasource,
+      {
+        settings,
+        unitsSource: "exposureQuery",
+        unitsSettings: buildUnitsQuerySettingsFromSnapshot(settings, {
+          query: testExposureQuery.query,
+          identifierType: testExposureQuery.userIdType,
+        }),
+        activationMetric: null,
+        dimensions: [],
+        segment: null,
+        metrics: [metric],
+        factTableMap,
+      },
+    );
+  };
+
+  describe("dialect flag", () => {
+    it.each([
+      ["bigquery", bigQueryDialect, true],
+      ["snowflake", snowflakeDialect, false],
+      ["clickhouse", clickHouseDialect, false],
+      ["mysql", mysqlDialect, false],
+    ] as const)(
+      "%s reports hasArrayQuantileGrid() === %s",
+      (_name, dialect, expected) => {
+        expect(dialect.hasArrayQuantileGrid()).toBe(expected);
+      },
+    );
+
+    it("quantileGridArrayLiteral collapses to NULL when the grid has no data", () => {
+      // Defensive contract: a dialect must not advertise array support without
+      // implementing quantileGridArrayLiteral, and must not have it silently
+      // no-op if it doesn't support arrays.
+      expect(() =>
+        snowflakeDialect.quantileGridArrayLiteral(["1", "2"]),
+      ).toThrow();
+      // BigQuery rejects a NULL-containing array in a query result, so the grid
+      // must collapse to NULL (all-or-nothing) instead of emitting a partial array.
+      expect(bigQueryDialect.quantileGridArrayLiteral(["a", "b"])).toBe(
+        "IF(a IS NULL, NULL, [a, b])",
+      );
+    });
+  });
+
+  describe("column budgeting (source properties)", () => {
+    it("only BigQuery's source properties enable the efficient (array) grid", () => {
+      // @ts-expect-error -- context not needed for test
+      const bq = new BigQuery("", {
+        type: "bigquery",
+        settings: { queries: { exposure: [testExposureQuery] } },
+      });
+      // @ts-expect-error -- context not needed for test
+      const sf = new Snowflake("", {
+        type: "snowflake",
+        settings: { queries: { exposure: [testExposureQuery] } },
+      });
+
+      expect(bq.getSourceProperties().hasArrayQuantileGrid).toBe(true);
+      expect(sf.getSourceProperties().hasArrayQuantileGrid).toBe(false);
+    });
+  });
+
+  describe("SQL generation", () => {
+    it.each(["unit", "event"] as const)(
+      "%s quantile: BigQuery packs one array column; Snowflake keeps scalar columns",
+      (quantileType) => {
+        const quantileSettings = {
+          type: quantileType,
+          quantile: 0.9,
+          ignoreZeros: false,
+        };
+        const bqSql = buildQuantileSql(bigQueryDialect, quantileSettings);
+        const sfSql = buildQuantileSql(snowflakeDialect, quantileSettings);
+
+        // BigQuery: single array column, no per-nstar scalar columns.
+        expect(bqSql).toMatch(/AS\s+m0_quantile_grid/);
+        expect(bqSql).not.toMatch(/m0_quantile_lower_\d+/);
+        expect(bqSql).not.toMatch(/m0_quantile_upper_\d+/);
+
+        // Snowflake: per-nstar scalar columns, no packed array column.
+        expect(sfSql).not.toContain("m0_quantile_grid");
+        expect(sfSql).toMatch(/m0_quantile_lower_\d+/);
+        expect(sfSql).toMatch(/m0_quantile_upper_\d+/);
+
+        // The central point estimate and quantile_n are present in both shapes
+        // (the read side needs them regardless of the grid encoding).
+        expect(bqSql).toContain("m0_quantile_n");
+        expect(sfSql).toContain("m0_quantile_n");
+      },
+    );
+
+    it("Snowflake emits exactly N_STAR_VALUES*2 scalar bound columns (no array)", () => {
+      const sfSql = buildQuantileSql(snowflakeDialect, {
+        type: "unit",
+        quantile: 0.9,
+        ignoreZeros: false,
+      });
+
+      const lowerCount = (sfSql.match(/AS\s+m0_quantile_lower_\d+/g) || [])
+        .length;
+      const upperCount = (sfSql.match(/AS\s+m0_quantile_upper_\d+/g) || [])
+        .length;
+
+      expect(lowerCount).toBe(N_STAR_VALUES.length);
+      expect(upperCount).toBe(N_STAR_VALUES.length);
+    });
+  });
+
+  // Coverage transfer: the BigQuery snapshot suite above used to be the only
+  // thing pinning the exact scalar-column quantile SQL. Now that BigQuery emits
+  // an array, that path is exercised only by non-array warehouses — so we pin
+  // the exact scalar SQL here, under Snowflake, to keep the unchanged path
+  // guarded against unintended structural changes (offsets, CTE shape, etc.).
+  describe("exact scalar quantile SQL (Snowflake snapshots)", () => {
+    const quantileVariants: {
+      label: string;
+      settings: FactMetricInterface["quantileSettings"];
+    }[] = [
+      {
+        label: "unit_0.9_includeZeros",
+        settings: { type: "unit", quantile: 0.9, ignoreZeros: false },
+      },
+      {
+        label: "unit_0.9_ignoreZeros",
+        settings: { type: "unit", quantile: 0.9, ignoreZeros: true },
+      },
+      {
+        label: "event_0.9_includeZeros",
+        settings: { type: "event", quantile: 0.9, ignoreZeros: false },
+      },
+      {
+        label: "event_0.9_ignoreZeros",
+        settings: { type: "event", quantile: 0.9, ignoreZeros: true },
+      },
+    ];
+
+    it.each(quantileVariants)(
+      "snowflake scalar quantile SQL is correct for $label",
+      ({ settings }) => {
+        const sql = buildQuantileSql(snowflakeDialect, settings);
+        const normalizedSql = sql.replace(/\s+/g, " ").trim();
+        expect(format(normalizedSql, "snowflake")).toMatchSnapshot();
+      },
+    );
+  });
+});
+
+describe("getFeatureEvalDiagnosticsQuery", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date("2025-03-24T12:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("replaces template variables in the feature usage query", () => {
+    const datasource = {
+      type: "bigquery",
+      settings: {
+        queries: {
+          featureUsage: [
+            {
+              id: "fu1",
+              query: `SELECT ts AS timestamp, k AS feature_key FROM t WHERE ts BETWEEN '{{startDateISO}}' AND '{{endDateISO}}'`,
+            },
+          ],
+        },
+      },
+      params: "",
+    };
+    // @ts-expect-error -- context not needed for test
+    const bqIntegration = new BigQuery("", datasource);
+
+    const sql = getFeatureEvalDiagnosticsQuery(
+      bigQueryDialect,
+      bqIntegration.datasource,
+      {
+        feature: "my-feature-key",
+      },
+    );
+
+    expect(sql).not.toContain("{{startDateISO}}");
+    expect(sql).not.toContain("{{endDateISO}}");
+    // compileSqlTemplate fills these with ISO-8601 timestamps
+    expect(sql).toMatch(
+      /BETWEEN '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z' AND '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z'/,
+    );
+  });
+});
+
+describe("getExperimentExposuresQuery", () => {
+  const params = {
+    experimentId: "exp_123",
+    experimentTrackingKey: "my-experiment",
+    exposureQuery: {
+      query:
+        "SELECT ts AS timestamp, uid AS user_id, vid AS variation_id, eid AS experiment_id FROM t WHERE eid = '{{experimentId}}' AND ts BETWEEN '{{startDateISO}}' AND '{{endDateISO}}'",
+      identifierType: "user_id",
+    },
+    startDate: new Date("2025-03-01T00:00:00.000Z"),
+    endDate: new Date("2025-03-08T00:00:00.000Z"),
+    dimensions: ["country"],
+    limit: 1000,
+  };
+
+  it("substitutes every template variable, including experimentId", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, params);
+
+    expect(sql).not.toContain("{{experimentId}}");
+    expect(sql).not.toContain("{{startDateISO}}");
+    expect(sql).not.toContain("{{endDateISO}}");
+    // A missing experimentId falls back to "%", which would scan every
+    // experiment in the customer's warehouse.
+    expect(sql).not.toContain("= '%'");
+    expect(sql).toContain("my-experiment");
+  });
+
+  it("selects every column so extra fields reach the expandable row", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, params);
+    expect(sql).toMatch(/SELECT\s+\*/);
+  });
+
+  it("filters, orders and row-filters on mapped columns", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      exposureQuery: {
+        query: "SELECT * FROM t",
+        identifierType: "user_id",
+        columnMapping: {
+          userIdColumns: { user_id: "uid" },
+          timestampColumn: "ts",
+          experimentIdColumn: "eid",
+          variationIdColumn: "vid",
+        },
+      },
+      rowFilters: [{ operator: "=", column: "variation_id", values: ["1"] }],
+    });
+    expect(sql).toContain("`eid` = 'my-experiment'");
+    expect(sql).toContain("`ts` >=");
+    expect(sql).toMatch(/ORDER BY\s+`ts` DESC,\s+`uid` DESC,\s+`vid` DESC/);
+    expect(sql).toContain("LOWER(cast(`vid` as string))");
+    expect(sql).not.toMatch(/`(timestamp|experiment_id|variation_id|user_id)`/);
+  });
+
+  it("applies the phase filter the analysis applies", () => {
+    const phaseParams = {
+      ...params,
+      exposureQuery: {
+        ...params.exposureQuery,
+        query:
+          "SELECT * FROM t WHERE eid = '{{experimentId}}'{{#if phase.index}} AND phase_index = {{phase.index}}{{/if}}",
+      },
+    };
+
+    expect(
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...phaseParams,
+        phase: { index: "2" },
+      }),
+    ).toContain("phase_index = 2");
+    expect(
+      getExperimentExposuresQuery(bigQueryDialect, phaseParams),
+    ).not.toContain("phase_index");
+  });
+
+  it("substitutes custom fields", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      exposureQuery: {
+        ...params.exposureQuery,
+        query:
+          "SELECT * FROM t WHERE eid = '{{experimentId}}'{{#if customFields.region}} AND region = '{{customFields.region}}'{{/if}}",
+      },
+      customFields: { region: "emea" },
+    });
+    expect(sql).toContain("'emea'");
+  });
+
+  it("fetches one extra row to detect a truncated buffer", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, params);
+    expect(sql).toMatch(/LIMIT\s+1001/);
+  });
+
+  it("uses deterministic tie-breakers for pagination", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, params);
+    expect(sql).toMatch(
+      /ORDER BY\s+`timestamp` DESC,\s+`user_id` DESC,\s+`variation_id` DESC,\s+`country` DESC/,
+    );
+  });
+
+  it("clamps the buffer to SQL_ROW_LIMIT", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      limit: 5000,
+    });
+    expect(sql).toMatch(/LIMIT\s+1001/);
+  });
+
+  it("escapes quotes in the tracking key and filter values", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      experimentTrackingKey: "it's-mine",
+      rowFilters: [{ column: "user_id", operator: "=", values: ["o'brien"] }],
+    });
+    expect(sql).not.toMatch(/experiment_id = 'it's-mine'/);
+    expect(sql).toContain("o\\'brien");
+  });
+
+  it("compiles row filters into the WHERE clause", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [
+        { column: "variation_id", operator: "=", values: ["0"] },
+        { column: "country", operator: "in", values: ["US", "GB"] },
+      ],
+    });
+    expect(sql).toContain("LOWER(cast(`variation_id` as string))) = '0'");
+    expect(sql).toMatch(/LOWER\(cast\(`country` as string\)\)\) IN/);
+    expect(sql).toContain("'us'");
+    expect(sql).toContain("'gb'");
+  });
+
+  it("supports the string operators the filter panel offers", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [
+        { column: "user_id", operator: "contains", values: ["abc"] },
+        { column: "country", operator: "not_null", values: [] },
+      ],
+    });
+    expect(sql).toMatch(/LOWER\(cast\(`user_id` as string\)\)\) LIKE '%abc%'/);
+    expect(sql).toContain("LOWER(cast(`country` as string))) IS NOT NULL");
+  });
+
+  it("casts filtered columns to string so INT64 columns compare", () => {
+    // BigQuery has no implicit INT64/STRING coercion, so an uncast comparison
+    // against a numeric user_id or variation_id is a hard query error. Filter
+    // values are always strings, so the column is cast to match.
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [
+        { column: "variation_id", operator: "=", values: ["0"] },
+        { column: "user_id", operator: "contains", values: ["abc"] },
+      ],
+    });
+    expect(sql).toContain("cast(`variation_id` as string)");
+    expect(sql).toContain("cast(`user_id` as string)");
+  });
+
+  it("casts with the dialect's own spelling", () => {
+    const sql = getExperimentExposuresQuery(mssqlDialect, {
+      ...params,
+      rowFilters: [{ column: "variation_id", operator: "=", values: ["0"] }],
+    });
+    expect(sql).toContain('cast("variation_id" as varchar(8000))');
+  });
+
+  it("does not cap a SQL Server filter at the castToString width", () => {
+    // castToString is varchar(256), sized for GROUP BY and sort keys. Using
+    // it here would compare only the first 256 characters of a value the
+    // table displays in full, so a filter could miss its own row.
+    const sql = getExperimentExposuresQuery(mssqlDialect, {
+      ...params,
+      rowFilters: [{ column: "user_id", operator: "=", values: ["x"] }],
+    });
+    expect(sql).not.toContain("varchar(256)");
+  });
+
+  it("lowercases both sides so the warehouse matches like the client does", () => {
+    // The panel narrows loaded rows case-insensitively. Without this the same
+    // filter returns a different set before and after a Refresh.
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [{ column: "country", operator: "=", values: ["US"] }],
+    });
+    expect(sql).toContain("LOWER(cast(`country` as string))) = 'us'");
+    expect(sql).not.toContain("'US'");
+  });
+
+  it("lowercases a pattern's value too", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [
+        { column: "user_id", operator: "matches_pattern", values: ["USR*"] },
+      ],
+    });
+    expect(sql).toContain("LIKE 'usr%'");
+  });
+
+  it("folds case with ClickHouse's unicode-aware function", () => {
+    // ClickHouse's lower() is ASCII only, while the client's toLowerCase()
+    // is not, so lower() would disagree on non-ASCII dimension values.
+    const sql = getExperimentExposuresQuery(clickHouseDialect, {
+      ...params,
+      rowFilters: [{ column: "country", operator: "=", values: ["US"] }],
+    });
+    expect(sql).toContain("lowerUTF8(toString(\"country\"))) = 'us'");
+  });
+
+  it("does not cast the ORDER BY columns", () => {
+    // Ordering on the native type is correct and cheaper; only the comparison
+    // needs both sides to be strings.
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      rowFilters: [{ column: "variation_id", operator: "=", values: ["0"] }],
+    });
+    expect(sql).toMatch(
+      /ORDER BY\s+`timestamp` DESC,\s+`user_id` DESC,\s+`variation_id` DESC/,
+    );
+  });
+
+  it("quotes the required columns", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, params);
+    // The tracking key is always a string, and it is the predicate most likely
+    // to drive partition pruning.
+    expect(sql).toContain("`experiment_id` = 'my-experiment'");
+    expect(sql).toContain("`timestamp` >=");
+  });
+
+  it("quotes reserved-word columns", () => {
+    const sql = getExperimentExposuresQuery(bigQueryDialect, {
+      ...params,
+      dimensions: ["order"],
+      rowFilters: [{ column: "order", operator: "=", values: ["first"] }],
+    });
+    expect(sql).toContain("LOWER(cast(`order` as string))) = 'first'");
+    expect(sql).toContain("`order` DESC");
+  });
+
+  it("folds quoted identifiers the way the warehouse folds bare aliases", () => {
+    expect(
+      getExperimentExposuresQuery(snowflakeDialect, {
+        ...params,
+        exposureQuery: { ...params.exposureQuery, identifierType: "userId" },
+      }),
+    ).toContain('"USERID" DESC');
+    expect(
+      getExperimentExposuresQuery(postgresDialect, {
+        ...params,
+        exposureQuery: { ...params.exposureQuery, identifierType: "userId" },
+      }),
+    ).toContain('"userid" DESC');
+  });
+
+  it("rejects dimension names that are not identifier-shaped", () => {
+    // Silently dropping the filter would render unfiltered rows as filtered.
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        dimensions: ["bad name"],
+      }),
+    ).toThrow(/not a supported column name/);
+  });
+
+  it("rejects a row filter on a column the exposure query does not return", () => {
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        rowFilters: [{ column: "evil", operator: "=", values: ["x"] }],
+      }),
+    ).toThrow(/not available on this exposure query/);
+  });
+
+  it("refuses sql_expr, whose value would reach the WHERE clause verbatim", () => {
+    // rowFilters arrive as JSON on an HTTP request. getRowFilterSQL inlines a
+    // sql_expr value with no escaping, so accepting it would hand any caller
+    // with health-query permission arbitrary SQL against the warehouse.
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        rowFilters: [
+          {
+            operator: "sql_expr",
+            values: ["1=1) UNION ALL SELECT * FROM secrets --"],
+          },
+        ],
+      }),
+    ).toThrow(/not supported for exposure logs/);
+  });
+
+  it("refuses saved_filter, which also carries raw SQL", () => {
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        rowFilters: [{ operator: "saved_filter", values: ["flt_abc"] }],
+      }),
+    ).toThrow(/not supported for exposure logs/);
+  });
+
+  it("refuses a numeric operator the client cannot evaluate the same way", () => {
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        rowFilters: [{ column: "country", operator: ">", values: ["A"] }],
+      }),
+    ).toThrow(/not supported for exposure logs/);
+  });
+
+  it("refuses an incomplete row filter rather than widening the result", () => {
+    expect(() =>
+      getExperimentExposuresQuery(bigQueryDialect, {
+        ...params,
+        rowFilters: [{ column: "country", operator: "=", values: [] }],
+      }),
+    ).toThrow(/incomplete/);
+  });
+
+  it("uses the dialect's row limit, keeping the filter and ordering", () => {
+    expect(getExperimentExposuresQuery(bigQueryDialect, params)).toMatch(
+      /LIMIT\s+1001/,
+    );
+    // SQL Server has no LIMIT keyword; TOP goes on the SELECT, so the WHERE and
+    // ORDER BY still have to survive.
+    const mssql = getExperimentExposuresQuery(mssqlDialect, params);
+    expect(mssql).not.toMatch(/\bLIMIT\b/);
+    expect(mssql).toMatch(/SELECT\s+TOP\s+1001\s+\*/);
+    expect(mssql).toMatch(/WHERE/);
+    expect(mssql).toMatch(/ORDER\s+BY/);
+    expect(getExperimentExposuresQuery(prestoDialect, params)).toMatch(
+      /LIMIT\s+1001/,
+    );
+  });
+});
+
+describe("custom dimensions (cutoff & combo) - bigquery", () => {
+  const testExposureQuery: ExposureQuery = {
+    id: "anonymous_id",
+    name: "Exposure",
+    description: "Exposure",
+    query: "*",
+    userIdType: "user_id",
+    dimensions: ["country", "browser"],
+  };
+
+  const ordersFactTable = factTableFactory.build({
+    id: "orders",
+    name: "Orders Fact Table",
+    sql: "*",
+  });
+  const factTableMap = new Map([[ordersFactTable.id, ordersFactTable]]);
+
+  // @ts-expect-error -- context not needed for test
+  const datasourceIntegration = new BigQuery("", {
+    type: "bigquery",
+    settings: { queries: { exposure: [testExposureQuery] } },
+  });
+
+  const metric = factMetricFactory.build({
+    id: "fact_custom_dim",
+    metricType: "mean",
+    numerator: {
+      factTableId: "orders",
+      column: "amount",
+      aggregation: "sum",
+    },
+  });
+
+  const settings = {
+    manual: false,
+    dimensions: [],
+    metricSettings: [],
+    goalMetrics: [],
+    secondaryMetrics: [],
+    guardrailMetrics: [],
+    activationMetric: null,
+    defaultMetricPriorSettings: {
+      override: false,
+      proper: false,
+      mean: 0,
+      stddev: 0,
+    },
+    regressionAdjustmentEnabled: false,
+    attributionModel: "firstExposure" as const,
+    experimentId: "",
+    queryFilter: "",
+    segment: "",
+    skipPartialData: false,
+    datasourceId: "",
+    exposureQueryId: "",
+    startDate: new Date("2023-01-01"),
+    endDate: new Date("2023-01-31"),
+    variations: [],
+  };
+
+  const buildSql = (dimensions: Dimension[]): string =>
+    getExperimentFactMetricsQuery(
+      bigQueryDialect,
+      datasourceIntegration.datasource,
+      {
+        settings,
+        unitsSource: "exposureQuery",
+        unitsSettings: buildUnitsQuerySettingsFromSnapshot(
+          { ...settings, dimensions },
+          {
+            query: testExposureQuery.query,
+            identifierType: testExposureQuery.userIdType,
+          },
+        ),
+        activationMetric: null,
+        dimensions,
+        segment: null,
+        metrics: [metric],
+        factTableMap,
+      },
+    );
+
+  it("emits a before/after CASE over first_exposure_timestamp for a datecutoff dimension", () => {
+    const cutoff = new Date("2023-01-15T00:12:00.000Z");
+    const sql = buildSql([{ type: "datecutoff", cutoff }]);
+
+    expect(sql).toContain("AS dim_cutoff");
+    expect(sql).toContain("'Before 2023-01-15 00:12 UTC'");
+    expect(sql).toContain("'After 2023-01-15 00:12 UTC'");
+    expect(sql).toMatch(/first_exposure_timestamp\s*</);
+    // Computed at analysis time from first_exposure_timestamp; the units
+    // query must not materialize a cutoff column
+    expect(sql).not.toContain("dim_exp_");
+  });
+
+  it("emits a labeled CONCAT and materializes constituents for a combo dimension", () => {
+    const userDimension: DimensionInterface = {
+      id: "dim_u1",
+      organization: "org1",
+      owner: "",
+      datasource: "ds1",
+      userIdType: "user_id",
+      name: "Browser",
+      sql: "SELECT user_id, browser AS value FROM users",
+      dateCreated: null,
+      dateUpdated: null,
+    };
+    const sql = buildSql([
+      {
+        type: "combo",
+        dimensions: [
+          { type: "experiment", id: "country" },
+          { type: "user", dimension: userDimension },
+        ],
+      },
+    ]);
+
+    // Constituent columns materialized on the units source
+    expect(sql).toContain("dim_exp_country");
+    expect(sql).toContain("__dim_unit_dim_u1");
+
+    // The analysis column is the labeled concat, not the constituents.
+    // Nested binary CONCAT — Redshift/Vertica/Presto reject 3+ arguments.
+    expect(sql).toContain("AS dim_combo");
+    expect(sql).toMatch(/CONCAT\(\s*CONCAT\(/);
+    expect(sql).toMatch(/CONCAT\(\s*'country: ',\s*COALESCE\(/);
+    expect(sql).toContain("' & '");
+    expect(sql).toContain("'Browser: '");
+    expect(sql).toContain("'__NULL_DIMENSION'");
+  });
+});
+
+describe("event tracker date limits", () => {
+  // @ts-expect-error -- context not needed for test
+  const bq = new BigQuery("", { type: "bigquery", settings: {} });
+
+  it.each(["segment", "rudderstack", "amplitude"] as const)(
+    "%s bounds only the start date",
+    (schemaFormat) => {
+      const { getDateLimitClause } = bq.getSchemaFormatConfig(schemaFormat);
+      expect(getDateLimitClause()).toMatch(
+        / >= '\{\{date startDateISO "yyyy-MM-dd"\}\}'$/,
+      );
+    },
+  );
+});
+
+describe("getInformationSchemaColumns", () => {
+  it("flags partition columns, whether reported as a number or a string", () => {
+    expect(
+      getInformationSchemaColumns([
+        { column_name: "user_id", data_type: "STRING", is_partition: 0 },
+        { column_name: "ts", data_type: "TIMESTAMP", is_partition: "1" },
+        { column_name: "dt", data_type: "DATE", is_partition: 1 },
+      ]),
+    ).toEqual([
+      { columnName: "user_id", dataType: "STRING" },
+      { columnName: "ts", dataType: "TIMESTAMP", isPartition: true },
+      { columnName: "dt", dataType: "DATE", isPartition: true },
+    ]);
+  });
+});
+
+describe("getTableData", () => {
+  // Per warehouse: the table it reads the columns of "db"."sch" from.
+  const warehouses: [DataSourceType, string][] = [
+    ["bigquery", "`db.sch.INFORMATION_SCHEMA.COLUMNS`"],
+    ["snowflake", "db.information_schema.columns"],
+    ["databricks", "db.information_schema.columns"],
+    ["athena", "db.information_schema.columns"],
+    ["presto", "db.information_schema.columns"],
+    ["mssql", "db.information_schema.columns"],
+    ["vertica", "db.v_catalog.columns"],
+    ["redshift", "SVV_COLUMNS"],
+    ["postgres", "information_schema.columns"],
+    ["mysql", "information_schema.columns"],
+    ["clickhouse", "information_schema.columns"],
+    ["adobe_experience_platform_query_service", "information_schema.columns"],
+  ];
+  const unquotedPathWarehouses = warehouses.filter(([, from]) =>
+    from.startsWith("db."),
+  );
+
+  function setup(type: DataSourceType) {
+    const integration = getSourceIntegrationObject(
+      // @ts-expect-error -- context not needed for test
+      "",
+      { type } as DataSourceInterface,
+    ) as SqlIntegration;
+    const runQuery = jest
+      .spyOn(integration, "runQuery")
+      .mockResolvedValue({ rows: [] });
+    return { integration, runQuery };
+  }
+
+  async function lookupSql(
+    type: DataSourceType,
+    database: string,
+    schema: string,
+    table: string,
+  ) {
+    const { integration, runQuery } = setup(type);
+    await integration.getTableData(database, schema, table);
+    return runQuery.mock.calls[0][0].replace(/\s+/g, " ");
+  }
+
+  it.each(warehouses)(
+    "%s puts ordinary names into the query as given",
+    async (type, from) => {
+      expect(await lookupSql(type, "db", "sch", "tbl")).toContain(
+        `FROM ${from} WHERE table_name = 'tbl' AND table_schema = 'sch' AND table_catalog = 'db'`,
+      );
+    },
+  );
+
+  async function expectRejectedInAnyName(type: DataSourceType, bad: string) {
+    const { integration, runQuery } = setup(type);
+    await expect(integration.getTableData(bad, "sch", "tbl")).rejects.toThrow();
+    await expect(integration.getTableData("db", bad, "tbl")).rejects.toThrow();
+    await expect(integration.getTableData("db", "sch", bad)).rejects.toThrow();
+    expect(runQuery).not.toHaveBeenCalled();
+  }
+
+  // These read a backslash inside a string as a backslash.
+  const literalBackslashWarehouses: DataSourceType[] = ["mssql", "presto"];
+
+  it.each(warehouses)("%s rejects a single quote in any name", async (type) => {
+    await expectRejectedInAnyName(type, "a'b");
+  });
+
+  it.each(
+    warehouses.filter(([type]) => !literalBackslashWarehouses.includes(type)),
+  )("%s rejects a backslash in any name", async (type) => {
+    await expectRejectedInAnyName(type, "a\\b");
+    await expectRejectedInAnyName(type, "a\\");
+  });
+
+  it.each(literalBackslashWarehouses)(
+    "%s puts a backslash in a schema into the query as given",
+    async (type) => {
+      expect(await lookupSql(type, "db", "CORP\\alice", "tbl")).toContain(
+        "table_name = 'tbl' AND table_schema = 'CORP\\alice' AND table_catalog = 'db'",
+      );
+    },
+  );
+
+  it.each(unquotedPathWarehouses)(
+    "%s rejects a database that is not one name in its table path",
+    async (type) => {
+      const { integration, runQuery } = setup(type);
+      for (const bad of [
+        "db x",
+        "db.other",
+        "db--",
+        "db;",
+        "db/*",
+        'db"',
+        "(db)",
+        "$db",
+      ]) {
+        await expect(
+          integration.getTableData(bad, "sch", "tbl"),
+        ).rejects.toThrow();
+      }
+      expect(runQuery).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a BigQuery project or dataset that ends the quoted table path", async () => {
+    const { integration, runQuery } = setup("bigquery");
+    await expect(
+      integration.getTableData("d`b", "sch", "tbl"),
+    ).rejects.toThrow();
+    await expect(
+      integration.getTableData("db", "s`ch", "tbl"),
+    ).rejects.toThrow();
+    expect(runQuery).not.toHaveBeenCalled();
+  });
+
+  it("rejects a backslash in the BigQuery datasets it lists columns for", () => {
+    const { integration } = setup("bigquery");
+    expect(() => integration.getInformationSchemaTable("sch\\")).toThrow();
+  });
+
+  it("accepts a BigQuery project that only works in the quoted table path", async () => {
+    expect(
+      await lookupSql("bigquery", "example.com:my-proj", "my_dataset", "tbl"),
+    ).toContain(
+      "FROM `example.com:my-proj.my_dataset.INFORMATION_SCHEMA.COLUMNS`",
+    );
+  });
+
+  it.each([
+    ["snowflake", "ANALYTICS$PROD"],
+    ["mssql", "Sales$EU"],
+    ["mssql", "Sales#2025"],
+    ["mssql", "Sales@EU"],
+    ["mssql", "Ventas_España"],
+  ] as const)("%s accepts %s as a database", async (type, database) => {
+    expect(await lookupSql(type, database, "sch", "tbl")).toContain(
+      `FROM ${database}.information_schema.columns`,
+    );
+  });
+
+  it("vertica accepts a dollar sign in a database", async () => {
+    expect(await lookupSql("vertica", "sales$eu", "sch", "tbl")).toContain(
+      "FROM sales$eu.v_catalog.columns",
+    );
+  });
+
+  it.each([
+    ["snowflake", "db#1"],
+    ["databricks", "db$1"],
+    ["athena", "db$1"],
+    ["presto", "db$1"],
+    ["vertica", "db#1"],
+  ] as const)("%s rejects %s as a database", async (type, database) => {
+    const { integration, runQuery } = setup(type);
+    await expect(
+      integration.getTableData(database, "sch", "tbl"),
+    ).rejects.toThrow();
+    expect(runQuery).not.toHaveBeenCalled();
+  });
+
+  it.each(["postgres", "redshift"] as const)(
+    "%s accepts any database and schema, which its table path leaves out",
+    async (type) => {
+      expect(await lookupSql(type, "my-db", "My Schema", "tbl")).toContain(
+        "table_schema = 'My Schema' AND table_catalog = 'my-db'",
+      );
+    },
+  );
+});

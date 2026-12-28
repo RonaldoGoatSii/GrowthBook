@@ -22,3 +22,7 @@ provider "helm" {
     cluster_ca_certificate = data.terraform_remote_state.cluster.outputs.cluster_ca_certificate
   }
 }
+
+provider "docker" {
+  host = var.docker_host
+}

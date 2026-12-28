@@ -1,2 +1,5 @@
 namespace_prefix      = "growthbook"
 envoy_gateway_version = "v1.9.3"
+api_image_name        = "growthbook-api"
+frontend_image_name   = "growthbook-frontend"
+image_tag             = "dev"

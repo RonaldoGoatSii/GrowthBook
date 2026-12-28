@@ -15,22 +15,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 # Lockfile and manifests first so the dependency layers are cached
-COPY patches ./patches
-COPY pnpm-lock.yaml ./
+COPY src/patches ./patches
+COPY src/pnpm-lock.yaml ./
 RUN pnpm fetch
-COPY .npmrc package.json pnpm-workspace.yaml ./
-COPY packages/front-end/package.json ./packages/front-end/
-COPY packages/back-end/package.json ./packages/back-end/
-COPY packages/sdk-js/package.json ./packages/sdk-js/
-COPY packages/sdk-react/package.json ./packages/sdk-react/
-COPY packages/remote-saved-groups-csv-parser/package.json ./packages/remote-saved-groups-csv-parser/
-COPY packages/shared/package.json ./packages/shared/
-COPY packages/stats-ts/package.json ./packages/stats-ts/
+COPY src/.npmrc src/package.json src/pnpm-workspace.yaml ./
+COPY src/packages/front-end/package.json ./packages/front-end/
+COPY src/packages/back-end/package.json ./packages/back-end/
+COPY src/packages/sdk-js/package.json ./packages/sdk-js/
+COPY src/packages/sdk-react/package.json ./packages/sdk-react/
+COPY src/packages/remote-saved-groups-csv-parser/package.json ./packages/remote-saved-groups-csv-parser/
+COPY src/packages/shared/package.json ./packages/shared/
+COPY src/packages/stats-ts/package.json ./packages/stats-ts/
 RUN GB_SKIP_PREPARE=1 pnpm install --frozen-lockfile --offline
 RUN pnpm rebuild kerberos
-# Source code last
-COPY packages ./packages
-COPY skills-src ./skills-src
+COPY src/packages ./packages
+COPY src/skills-src ./skills-src
 RUN pnpm build \
     && test -d packages/front-end/.next \
     && CI=true GB_SKIP_PREPARE=1 pnpm install --frozen-lockfile --offline --prod --no-optional \

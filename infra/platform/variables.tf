@@ -34,3 +34,52 @@ variable "shell" {
   type        = string
   default     = "bash"
 }
+
+variable "mongo_user" {
+  description = "MongoDB root username"
+  type        = string
+  sensitive   = true
+}
+
+variable "mongo_password" {
+  description = "MongoDB root password"
+  type        = string
+  sensitive   = true
+}
+
+variable "jwt_secret" {
+  description = "GrowthBook JWT signing key"
+  type        = string
+  sensitive   = true
+}
+
+variable "encryption_key" {
+  description = "GrowthBook data source encryption key"
+  type        = string
+  sensitive   = true
+}
+
+variable "mongo_image" {
+  description = "MongoDB image"
+  type        = string
+}
+
+variable "mongo_storage_size" {
+  description = "Size of the MongoDB volume"
+  type        = string
+}
+
+variable "mongo_storage_class" {
+  description = "StorageClass of the MongoDB volume"
+  type        = string
+}
+
+variable "mongo_resources" {
+  description = "Requests and limits of the MongoDB container"
+  type = object({
+    cpu_request    = string
+    memory_request = string
+    cpu_limit      = string
+    memory_limit   = string
+  })
+}

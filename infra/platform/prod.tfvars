@@ -8,3 +8,16 @@ mongo_resources = {
   cpu_limit      = "500m"
   memory_limit   = "512Mi"
 }
+
+app_origin           = "http://app.growthbook.local"
+api_host             = "http://api.growthbook.local"
+api_replicas         = 1
+upload_storage_size  = "1Gi"
+upload_storage_class = "local-path"
+
+api_resources = {
+  cpu_request    = "200m"
+  memory_request = "1Gi"
+  cpu_limit      = "1"
+  memory_limit   = "3Gi"
+}

@@ -83,3 +83,38 @@ variable "mongo_resources" {
     memory_limit   = string
   })
 }
+
+variable "app_origin" {
+  description = "Public URL of the frontend, used by the API for CORS"
+  type        = string
+}
+
+variable "api_host" {
+  description = "Public URL of the API, used by the browser through the frontend"
+  type        = string
+}
+
+variable "api_replicas" {
+  description = "Number of API replicas"
+  type        = number
+}
+
+variable "api_resources" {
+  description = "Requests and limits of the API container"
+  type = object({
+    cpu_request    = string
+    memory_request = string
+    cpu_limit      = string
+    memory_limit   = string
+  })
+}
+
+variable "upload_storage_size" {
+  description = "Size of the API uploads volume"
+  type        = string
+}
+
+variable "upload_storage_class" {
+  description = "StorageClass of the API uploads volume"
+  type        = string
+}

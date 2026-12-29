@@ -27,3 +27,12 @@ api_resources = {
   cpu_limit      = "1"
   memory_limit   = "2Gi"
 }
+
+frontend_replicas = 1
+
+frontend_resources = {
+  cpu_request    = "100m"
+  memory_request = "256Mi"
+  cpu_limit      = "1"
+  memory_limit   = "1Gi"
+}

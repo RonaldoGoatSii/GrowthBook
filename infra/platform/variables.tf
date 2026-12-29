@@ -118,3 +118,18 @@ variable "upload_storage_class" {
   description = "StorageClass of the API uploads volume"
   type        = string
 }
+
+variable "frontend_replicas" {
+  description = "Number of frontend replicas"
+  type        = number
+}
+
+variable "frontend_resources" {
+  description = "Requests and limits of the frontend container"
+  type = object({
+    cpu_request    = string
+    memory_request = string
+    cpu_limit      = string
+    memory_limit   = string
+  })
+}

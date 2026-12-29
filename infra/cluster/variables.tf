@@ -22,3 +22,9 @@ variable "memory" {
   description = "Memory per node, for example 4096mb"
   type        = string
 }
+
+variable "shell" {
+  description = "Shell used to run scripts/fix-cni.sh"
+  type        = string
+  default     = "bash"
+}

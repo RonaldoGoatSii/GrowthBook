@@ -14,3 +14,14 @@ resource "minikube_cluster" "this" {
     "storage-provisioner-rancher",
   ]
 }
+
+resource "null_resource" "fix_cni" {
+  triggers = {
+    cluster_id = minikube_cluster.this.id
+  }
+
+  provisioner "local-exec" {
+    interpreter = [var.shell, "-c"]
+    command     = "${path.module}/../../scripts/fix-cni.sh ${minikube_cluster.this.cluster_name}"
+  }
+}

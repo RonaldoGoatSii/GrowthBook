@@ -8,7 +8,9 @@ resource "kubernetes_manifest" "gateway_class" {
     spec = {
       controllerName = "gateway.envoyproxy.io/gatewayclass-controller"
     }
+   
   }
+   depends_on = [helm_release.envoy_gateway]
 }
 
 resource "kubernetes_manifest" "gateway" {
@@ -30,7 +32,9 @@ resource "kubernetes_manifest" "gateway" {
         }
       }]
     }
+    
   }
+  depends_on = [helm_release.envoy_gateway]
 }
 
 resource "kubernetes_manifest" "route_frontend" {
@@ -48,7 +52,9 @@ resource "kubernetes_manifest" "route_frontend" {
         backendRefs = [{ name = "frontend", port = 3000 }]
       }]
     }
+    
   }
+  depends_on = [helm_release.envoy_gateway]
 }
 
 resource "kubernetes_manifest" "route_api" {
@@ -66,5 +72,7 @@ resource "kubernetes_manifest" "route_api" {
         backendRefs = [{ name = "api", port = 3100 }]
       }]
     }
+    
   }
+  depends_on = [helm_release.envoy_gateway]
 }

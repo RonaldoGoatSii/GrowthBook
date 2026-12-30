@@ -143,7 +143,7 @@ Expected: HTML with `<title>GrowthBook</title>`, and `{"status":200,"healthy":tr
 
 Evidence: after the restart, the feature flag `Banana` in the project `My First Project` is still there, with its revision published in `dev` and `production`:
 
-![Feature flag survives a MongoDB restart](/infra/platform/img/restart.png)
+![Feature flag survives a MongoDB restart](/docs/restart.png)
 
 MongoDB persistence, with the database Pod deleted and the data still there:
 

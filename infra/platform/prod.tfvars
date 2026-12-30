@@ -30,3 +30,6 @@ frontend_resources = {
   cpu_limit      = "1"
   memory_limit   = "3Gi"
 }
+
+app_hostname = "app.growthbook.local"
+api_hostname = "api.growthbook.local"

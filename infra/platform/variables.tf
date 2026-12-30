@@ -133,3 +133,13 @@ variable "frontend_resources" {
     memory_limit   = string
   })
 }
+
+variable "app_hostname" {
+  description = "Public hostname of the frontend"
+  type        = string
+}
+
+variable "api_hostname" {
+  description = "Public hostname of the API"
+  type        = string
+}

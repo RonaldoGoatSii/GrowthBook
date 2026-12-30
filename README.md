@@ -9,15 +9,16 @@ Upstream: https://github.com/growthbook/growthbook at commit `7dd6b4a823dd211aa4
 Components:
 
 ```
-browser ──> frontend (Next.js, :3000)
-   └──────> api (Node + Python gbstats, :3100) ──> db (MongoDB 7.0.14, :27017)
+browser ──> Envoy Gateway ──> frontend (Next.js, :3000)
+   └─────────────────────────> api (Node + Python gbstats, :3100) ──> db (MongoDB 7.0.14, :27017)
 ```
 
 | Component | Port | Depends on |
 |---|---|---|
 | db (MongoDB 7.0.14) | 27017 | none (StatefulSet with a 1Gi volume) |
 | api | 3100 | db |
-| frontend | 3000 | api (the browser calls the api directly, using API_HOST) |
+| frontend | 3000 | api (the browser calls the api directly, using `API_HOST`) |
+| Envoy Gateway | 80 | routes `app.growthbook.local` to the frontend and `api.growthbook.local` to the api |
 
 ## Prerequisites
 
@@ -29,6 +30,7 @@ browser ──> frontend (Next.js, :3000)
 | kubectl | any recent version |
 | Trivy | 0.77.0 (only to regenerate the reports) |
 | Git Bash (Windows) | for `scripts/load-image.sh` and `scripts/fix-cni.sh`; on Linux, bash is enough |
+| Administrator rights (Windows) | for `minikube tunnel` and for editing the `hosts` file |
 
 ## Build
 
@@ -51,8 +53,6 @@ trivy image --no-progress --output trivy-frontend.txt growthbook-frontend:dev
 Pending: the Compose setup is written and was tested (three services, data survives a database restart), but this section is not yet filled in with the final commands.
 
 ## Deploy
-
-Pending for the Gateway. The cluster, the platform base, MongoDB, the API and the frontend are written and tested in `dev`.
 
 Cluster (from the repository root):
 
@@ -94,46 +94,68 @@ terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -var="shel
 
 If `minikube profile list` shows the profile as `Stopped`, start it with `minikube start -p growthbook-dev`, then run `terraform apply -var-file="dev.tfvars"` in `infra/cluster` again. A restart of Docker Desktop changes the API server port, and the platform reads the old address from the cluster state.
 
+Expose the Gateway on Windows. Open a PowerShell as administrator and keep it running while you use the application:
+
+```powershell
+minikube tunnel -p growthbook-dev
+```
+
+Then add the two hostnames to the `hosts` file (`C:\Windows\System32\drivers\etc\hosts`, edited as administrator):
+
+```
+127.0.0.1 app.growthbook.local api.growthbook.local
+```
+
+On Linux, the same line goes in `/etc/hosts`, and `minikube tunnel` needs `sudo`.
+
 ## Verify
 
-Pending: the "It works when" check in the browser needs the Gateway.
-
-Evidence so far:
-
-Pods and services in `dev`:
+Pods, services and the Gateway in `dev`:
 
 ```bash
 kubectl get pods,svc -n growthbook-dev
+kubectl get gateway,httproute -n growthbook-dev
 ```
 
-MongoDB persistence (after deleting the Pod, the document is still there):
+The Gateway must show `PROGRAMMED True` with address `127.0.0.1`.
+
+Routes through the Gateway:
 
 ```bash
-kubectl delete pod mongo-0 -n growthbook-dev
-kubectl wait --for=condition=Ready pod/mongo-0 -n growthbook-dev --timeout=120s
+curl http://app.growthbook.local/
+curl http://api.growthbook.local/healthcheck
 ```
 
-API health, through a port-forward:
+Expected: HTML with `<title>GrowthBook</title>`, and `{"status":200,"healthy":true}`.
+
+"It works when" check in the browser (`http://app.growthbook.local`):
+
+1. Register (creates the organization and the user).
+2. Create a project and a feature flag.
+3. Delete the MongoDB Pod and wait for it to come back:
+
+   ```bash
+   kubectl delete pod mongo-0 -n growthbook-dev
+   kubectl wait --for=condition=Ready pod/mongo-0 -n growthbook-dev --timeout=120s
+   ```
+
+4. Reload the page, log in, and check that the project and the feature flag are still there.
+
+Evidence: after the restart, the feature flag `Banana` in the project `My First Project` is still there, with its revision published in `dev` and `production`:
+
+![Feature flag survives a MongoDB restart](/infra/platform/img/restart.png)
+
+MongoDB persistence, with the database Pod deleted and the data still there:
 
 ```bash
-kubectl port-forward -n growthbook-dev svc/api 3100:3100
-curl http://localhost:3100/healthcheck
+kubectl exec -n growthbook-dev mongo-0 -- mongosh --quiet -u root -p <password> --authenticationDatabase admin --eval "db.getSiblingDB('teste').c.find().toArray()"
 ```
 
-Expected output: `{"status":200,"healthy":true}`.
-
-Frontend, through a port-forward:
-
-```bash
-kubectl port-forward -n growthbook-dev svc/frontend 3000:3000
-curl http://localhost:3000
-```
-
-Expected output: HTML with `<title>GrowthBook</title>`.
+Use the password from your `dev.secrets.tfvars`; do not paste it into the README.
 
 ## Clean up
 
-Pending: the teardown order (platform first, then cluster) will be written when the Gateway is complete.
+Pending: the teardown order (platform first, then cluster) will be written when the NetworkPolicies and the `prod` cycle are complete.
 
 ## Design decisions
 
@@ -159,9 +181,11 @@ Pending: the teardown order (platform first, then cluster) will be written when 
 
 **MongoDB credentials apply only to empty volumes.** The root user and password from the environment are used only when the data volume is empty. After the first start, changing the value in the Secret does not change the database password. The password was changed inside MongoDB with `changeUserPassword` to match the Secret. Anyone cloning the project should set their values in `dev.secrets.tfvars` before the first apply.
 
+**Gateway API and ingress.** Envoy Gateway is installed with a `helm_release` at a fixed chart version. The `GatewayClass`, `Gateway` and `HTTPRoute` objects are created with `kubernetes_manifest`, because they are custom resources that only exist after Envoy Gateway is installed. The routes use two hostnames without path prefixes, because the frontend's `/auth` cookie is scoped to that path. The browser reaches the Gateway through `minikube tunnel`.
+
 **API uploads volume.** The API writes uploads to a PersistentVolumeClaim. With one node and `ReadWriteOnce`, all replicas must run on the same node; the single-node cluster guarantees this. Write permission for UID 1000 on the volume is not yet verified.
 
-**Frontend runs in the browser's view of the API.** The frontend reads `API_HOST` at runtime and passes it to the browser, so it must be the public address seen through the Gateway, not a cluster address. This is not yet tested end to end, because the Gateway is pending.
+**Frontend runs in the browser's view of the API.** The frontend reads `API_HOST` at runtime and passes it to the browser, so it must be the public address seen through the Gateway (`http://api.growthbook.local`), not a cluster address. Verified in the browser: registration, project and feature flag creation go through this address.
 
 ## AI usage
 
@@ -176,3 +200,4 @@ Tool: Claude (Anthropic), in the claude.ai chat interface. Used for explanations
 | MongoDB | Secret, headless Service and StatefulSet. | Verified the data survives a Pod delete. Changed the Mongo password manually after finding the root password is only applied to empty volumes. |
 | API | ConfigMap, Secret, uploads PVC, Deployment and Service. | Found the CNI conflict with Podman through the Pod and node routes and the DNS tests; wrote `scripts/fix-cni.sh`. Liveness probe made more tolerant after restart loops. |
 | Frontend | ConfigMap, Deployment and Service. | Checked the served HTML with curl; no changes to the draft were needed. |
+| Gateway | GatewayClass, Gateway and HTTPRoutes. | Checked the Gateway status with `kubectl describe`, then started `minikube tunnel` to get an address; hostnames chosen to avoid the `/auth` path problem. |

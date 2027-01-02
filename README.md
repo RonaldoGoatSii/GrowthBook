@@ -36,9 +36,12 @@ Use the same versions as the reports whenever possible.
 
 ## Status of the tests
 
-The whole deploy was run and checked on one machine: Windows 11, Docker Desktop with the WSL2 engine limited to 10 GB, 16 GB of RAM, minikube with the docker driver. The `dev` and `prod` cycles (create, verify, destroy) were completed on that machine, and the `dev` cluster was recreated from scratch once.
+The whole deploy was run on one machine: Windows 11, Docker Desktop with the WSL2 engine limited to 10 GB, 16 GB of RAM, minikube with the docker driver.
 
-Not yet tested: a clean clone on a fresh machine, and the Linux / dev container path. The first build of both images takes 20 to 40 minutes, and on machines with less memory the Docker engine can stall during the platform apply; if that happens, restart the Docker engine, confirm the cluster address, and build the images before applying the platform.
+- `dev` and `prod` cycles (create, verify, destroy) were completed on that machine, and the `dev` cluster was recreated from scratch.
+- A clean clone test was run in a new folder with no prior state: build, cluster and platform were applied, and `curl http://api.growthbook.local/healthcheck` returned `{"status":200,"healthy":true}` through the Gateway. During that run the Podman bridge `cni-podman0` had to be removed by hand, because `fix-cni.sh` did not remove it at the time. The script was corrected afterwards, but the corrected script has not yet been re-tested from a clean clone.
+
+Not yet tested: the Linux / dev container path. The first build of both images takes 20 to 40 minutes, and on machines with less memory the Docker engine can stall during the platform apply; if that happens, restart the Docker engine, confirm the cluster address, and build the images before applying the platform.
 
 ## Build
 

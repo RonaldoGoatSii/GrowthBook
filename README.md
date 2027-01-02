@@ -22,26 +22,43 @@ browser ──> Envoy Gateway ──> frontend (Next.js, :3000)
 
 ## Prerequisites
 
-| Tool | Version used |
-|---|---|
-| Docker Desktop | with 8 GB RAM assigned to the engine (`.wslconfig` on Windows) |
-| Terraform | >= 1.8.4 |
-| minikube | v1.34.0 Kubernetes, docker driver |
-| kubectl | any recent version |
-| Trivy | 0.77.0 (only to regenerate the reports) |
-| Git Bash (Windows) | for `scripts/load-image.sh` and `scripts/fix-cni.sh`; on Linux, bash is enough |
-| Administrator rights (Windows) | for `minikube tunnel` and for editing the `hosts` file |
+| Tool | Version used | Linux / dev container | Windows |
+|---|---|---|---|
+| Docker | with 8 GB RAM for the engine | yes | Docker Desktop (`.wslconfig` for memory) |
+| Terraform | >= 1.8.4 | yes | yes |
+| minikube | v1.34.0 Kubernetes, docker driver | yes | yes |
+| kubectl | any recent version | yes | yes |
+| Trivy | 0.77.0 (only to regenerate the reports) | optional | optional |
+| bash | Linux default | yes | Git Bash (for `load-image.sh` and `fix-cni.sh`) |
+| Administrator rights | for `minikube tunnel` and `hosts` | `sudo` | run the terminal as administrator |
+
+Use the same versions as the reports whenever possible.
+
+## Status of the tests
+
+The whole deploy was run and checked on one machine: Windows 11, Docker Desktop with the WSL2 engine limited to 10 GB, 16 GB of RAM, minikube with the docker driver. The `dev` and `prod` cycles (create, verify, destroy) were completed on that machine, and the `dev` cluster was recreated from scratch once.
+
+Not yet tested: a clean clone on a fresh machine, and the Linux / dev container path. The first build of both images takes 20 to 40 minutes, and on machines with less memory the Docker engine can stall during the platform apply; if that happens, restart the Docker engine, confirm the cluster address, and build the images before applying the platform.
 
 ## Build
 
-Run from the repository root (the build context is the root, see Design decisions):
+Run from the repository root (the build context is the root, see Design decisions).
+
+Linux / dev container:
 
 ```bash
 docker build -f api/Dockerfile -t growthbook-api:dev .
 docker build -f frontend/Dockerfile -t growthbook-frontend:dev .
 ```
 
-Vulnerability reports, generated with Trivy 0.77.0 on 2026-12-27:
+Windows (PowerShell):
+
+```powershell
+docker build -f api/Dockerfile -t growthbook-api:dev .
+docker build -f frontend/Dockerfile -t growthbook-frontend:dev .
+```
+
+The vulnerability reports are already in the repository (`trivy-api.txt`, `trivy-frontend.txt`, generated with Trivy 0.77.0 on 2026-12-27). To regenerate them after a rebuild:
 
 ```bash
 trivy image --no-progress --output trivy-api.txt growthbook-api:dev
@@ -52,17 +69,27 @@ trivy image --no-progress --output trivy-frontend.txt growthbook-frontend:dev
 
 Docker Compose runs the three tiers on your machine, without Kubernetes. The secrets come from a `.env` file that is not committed.
 
+Linux / dev container:
+
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` and replace every `change-me` with your own values (`MONGO_PASSWORD`, `JWT_SECRET`, `ENCRYPTION_KEY`). Then:
+Windows (PowerShell):
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env` and replace every `change-me` with your own values (`MONGO_PASSWORD`, `JWT_SECRET`, `ENCRYPTION_KEY`). Then, on both systems:
 
 ```bash
 docker compose up -d
 docker compose ps
 curl http://localhost:3100/healthcheck
 ```
+
+On Windows, use `curl.exe` instead of `curl` (PowerShell aliases `curl` to `Invoke-WebRequest`).
 
 Expected: the three services `healthy`, and `{"status":200,"healthy":true}`. Open `http://localhost:3000` in the browser.
 
@@ -78,14 +105,32 @@ To remove the data as well, add `-v`. This deletes the MongoDB volume.
 
 Deploy goes in this order, always from the `infra/` folders. Each step uses a Terraform workspace (`dev` or `prod`) and a matching `.tfvars` file.
 
+**Important:** every `terraform apply` and `terraform destroy` must be run inside the folder shown, with the workspace selected first (`terraform workspace show` confirms it). Running in the wrong folder or workspace creates a cluster with the wrong name (for example `growthbook-default`).
+
+On Windows, every `apply` and `destroy` must also pass `-var="shell=..."` pointing to Git Bash. Without it, `bash` resolves to WSL, which cannot see `minikube.exe`, and `load-image.sh` or `fix-cni.sh` fail with `Bash/Service`. On Linux, `shell=bash` is the default and can be omitted.
+
 ### 1. Cluster
+
+Linux / dev container:
 
 ```bash
 cd infra/cluster
 terraform init
 terraform workspace select -or-create dev
-terraform apply -var-file="dev.tfvars" -var="shell=bash"
-terraform apply -var-file="dev.tfvars" -var="shell=bash"
+terraform workspace show
+terraform apply -var-file="dev.tfvars"
+terraform apply -var-file="dev.tfvars"
+```
+
+Windows (PowerShell):
+
+```powershell
+cd infra\cluster
+terraform init
+terraform workspace select -or-create dev
+terraform workspace show
+terraform apply -var-file="dev.tfvars" -var="shell=C:\Program Files\Git\bin\bash.exe"
+terraform apply -var-file="dev.tfvars" -var="shell=C:\Program Files\Git\bin\bash.exe"
 ```
 
 The cluster needs two applies: the first creates it with minikube's default addons, the second disables `default-storageclass` and `storage-provisioner`. Check with:
@@ -95,13 +140,11 @@ minikube addons list -p growthbook-dev | grep storage
 kubectl get storageclass
 ```
 
-On Windows, replace `shell=bash` with the Git Bash path:
-
-```powershell
-terraform apply -var-file="dev.tfvars" -var="shell=C:\Program Files\Git\bin\bash.exe"
-```
+Only `local-path (default)` should be listed as the default StorageClass.
 
 ### 2. Platform
+
+Linux / dev container:
 
 ```bash
 cd ../platform
@@ -110,39 +153,76 @@ terraform workspace select -or-create dev
 cp dev.secrets.tfvars.example dev.secrets.tfvars
 ```
 
-Edit `dev.secrets.tfvars` with your own values **before the first apply**. The MongoDB root password is only used when the data volume is empty, so changing it afterwards requires recreating the volume.
+Windows (PowerShell):
 
-On a fresh cluster, the Gateway API custom resources only exist after Envoy Gateway is installed. Install Envoy first, then the rest:
-
-```bash
-terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -var="shell=bash" "-target=helm_release.envoy_gateway"
-terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -var="shell=bash"
+```powershell
+cd ..\platform
+terraform init
+terraform workspace select -or-create dev
+Copy-Item dev.secrets.tfvars.example dev.secrets.tfvars
 ```
 
-Windows PowerShell needs the `-target` in quotes, and the Git Bash path instead of `bash`:
+Edit `dev.secrets.tfvars` with your own values **before the first apply**. The MongoDB root password is only used when the data volume is empty, so changing it afterwards requires recreating the volume.
+
+On a fresh cluster, the Gateway API custom resources only exist after Envoy Gateway is installed. Install Envoy first, then the rest.
+
+Linux / dev container:
+
+```bash
+terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -target=helm_release.envoy_gateway
+terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars"
+```
+
+Windows (PowerShell), with the `-target` in quotes and the Git Bash path:
 
 ```powershell
 terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -var="shell=C:\Program Files\Git\bin\bash.exe" "-target=helm_release.envoy_gateway"
 terraform apply -var-file="dev.tfvars" -var-file="dev.secrets.tfvars" -var="shell=C:\Program Files\Git\bin\bash.exe"
 ```
 
+Check that the CRDs exist before the second command:
+
+```bash
+kubectl get crd | grep gateway.networking
+```
+
 For `prod`, use the same steps with `prod` as the workspace and `prod.tfvars` / `prod.secrets.tfvars`.
 
 ### 3. Expose the Gateway
 
-Open a terminal as administrator and keep it running while you use the application:
+Keep this running while you use the application.
+
+Linux / dev container (with `sudo`):
+
+```bash
+sudo minikube tunnel -p growthbook-dev
+```
+
+Windows (PowerShell opened as administrator):
 
 ```powershell
 minikube tunnel -p growthbook-dev
 ```
 
-The Gateway shows `PROGRAMMED True` with address `127.0.0.1` only while the tunnel runs. Then add the hostnames to the `hosts` file (`C:\Windows\System32\drivers\etc\hosts`, edited as administrator):
+The Gateway shows `PROGRAMMED True` with address `127.0.0.1` only while the tunnel runs. Then add the hostnames to the hosts file:
+
+- Linux / dev container: `/etc/hosts`, edited with `sudo`.
+- Windows: `C:\Windows\System32\drivers\etc\hosts`, edited as administrator.
+
+Add this line to the end:
 
 ```
 127.0.0.1 app.growthbook.local api.growthbook.local
 ```
 
-On Linux, the same line goes in `/etc/hosts`, and `minikube tunnel` needs `sudo`.
+Check it:
+
+```bash
+curl http://app.growthbook.local/
+curl http://api.growthbook.local/healthcheck
+```
+
+Windows: use `curl.exe`.
 
 ### If the cluster is stopped
 
@@ -152,7 +232,7 @@ A restart of Docker Desktop or WSL stops the minikube cluster and changes its AP
 minikube start -p growthbook-dev
 ```
 
-If the platform then fails to connect, the state still has the old address. In that case, recreate the cluster as described in Clean up and Deploy.
+If the platform then fails to connect, the state still has the old address. Recreate the cluster as described in Clean up and Deploy.
 
 ## Verify
 
@@ -173,7 +253,7 @@ curl http://app.growthbook.local/
 curl http://api.growthbook.local/healthcheck
 ```
 
-Expected: HTML with `<title>GrowthBook</title>`, and `{"status":200,"healthy":true}`.
+Expected: HTML with `<title>GrowthBook</title>`, and `{"status":200,"healthy":true}`. On Windows, use `curl.exe`.
 
 "It works when" check in the browser (`http://app.growthbook.local`):
 
@@ -190,40 +270,45 @@ Expected: HTML with `<title>GrowthBook</title>`, and `{"status":200,"healthy":tr
 
 Evidence: after the restart, the feature flag `Banana` in the project `My First Project` is still there, with its revision published in `dev` and `production`:
 
-![Feature flag survives a MongoDB restart](docs/verify-feature-after-restart.png)
+![Feature flag survives a MongoDB restart](docs/restart.png)
 
 `prod` was checked the same way: two replicas of the API and of the frontend, all `1/1`, the Gateway `PROGRAMMED True`, and both routes answering through the Gateway.
 
 ## Clean up
 
-Destroy in the reverse order of creation: the platform first, then the cluster.
+Destroy in the reverse order of creation: the platform first, then the cluster. Run from the folders shown, with the workspace selected.
+
+Linux / dev container:
 
 ```bash
 cd infra/platform
 terraform workspace select prod
-terraform destroy -var-file="prod.tfvars" -var-file="prod.secrets.tfvars" -var="shell=bash"
+terraform destroy -var-file="prod.tfvars" -var-file="prod.secrets.tfvars"
 cd ../cluster
 terraform workspace select prod
-terraform destroy -var-file="prod.tfvars" -var="shell=bash"
+terraform destroy -var-file="prod.tfvars"
 ```
+
+Windows (PowerShell): the same commands, with `-var="shell=C:\Program Files\Git\bin\bash.exe"` added to each `destroy`.
 
 Then the same for `dev`, with `dev.tfvars` and `dev.secrets.tfvars`.
 
-If `destroy` hangs on the `gatewayclass` or on the Gateway, the cause is a finalizer left by Envoy after its controller was already removed. Clear it by hand and repeat the destroy:
+If `destroy` hangs on the `gatewayclass` or on the Gateway, the cause is a finalizer left by Envoy after its controller was already removed. Find the name and clear the finalizer:
 
 ```bash
-kubectl patch gatewayclass envoy-growthbook-prod --type=merge -p '{"metadata":{"finalizers":null}}'
+kubectl get gatewayclass
+kubectl patch gatewayclass <name> --type=merge -p '{"metadata":{"finalizers":null}}'
 ```
 
 On Windows PowerShell, escape the inner quotes:
 
 ```powershell
-kubectl patch gatewayclass envoy-growthbook-prod --type=merge -p "{\`"metadata\`":{\`"finalizers\`":null}}"
+kubectl patch gatewayclass <name> --type=merge -p "{\`"metadata\`":{\`"finalizers\`":null}}"
 ```
 
 If the namespace stays in `Terminating`, or the cluster is disposable, `minikube delete -p growthbook-prod` removes everything in one step, and the cluster `destroy` then clears the state.
 
-Stop the cluster without deleting it, to free memory:
+To stop the cluster without deleting it, to free memory:
 
 ```bash
 minikube stop -p growthbook-dev
